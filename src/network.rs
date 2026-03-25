@@ -190,18 +190,109 @@ impl Transformer {
     }
 }
 
-/// Load a Cellpose-SAM model from a safetensors file.
+/// Load a Cellpose-SAM model from a .pth or .safetensors file.
 ///
-/// Use `convert_pth_to_safetensors` to convert PyTorch .pth weights first.
+/// Automatically detects format based on file extension.
 pub fn load_model(
     path: &std::path::Path,
     config: &TransformerConfig,
     device: &Device,
 ) -> Result<Transformer> {
-    let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)?
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let vb = match ext.as_str() {
+        "pth" | "pt" => {
+            VarBuilder::from_pth(path, DType::F32, device)?
+        }
+        _ => unsafe {
+            VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)?
+        },
     };
     Transformer::new(config, vb)
+}
+
+/// Default model directory (~/.cellpose/models/).
+pub fn default_model_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".cellpose").join("models")
+}
+
+/// Default path for the CP-SAM model.
+pub fn default_model_path() -> std::path::PathBuf {
+    default_model_dir().join("cpsam.pth")
+}
+
+/// Google Drive file ID for the default CP-SAM model.
+const CPSAM_GDRIVE_ID: &str = "1zHGFYCqRCTwTPwgEUMNZu0EhQy2zaovg";
+
+/// Download the pretrained CP-SAM model from Google Drive.
+///
+/// Saves to `~/.cellpose/models/cpsam.pth`. Returns the path.
+pub fn download_model(verbose: bool) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let dest = default_model_path();
+
+    if dest.exists() {
+        if verbose {
+            eprintln!("Model already exists at {}", dest.display());
+        }
+        return Ok(dest);
+    }
+
+    let model_dir = default_model_dir();
+    std::fs::create_dir_all(&model_dir)?;
+
+    if verbose {
+        eprintln!("Downloading CP-SAM model to {} ...", dest.display());
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()?;
+
+    // Google Drive: for large files, use drive.usercontent.google.com with confirm=t
+    // to bypass the virus scan warning page.
+    let url = format!(
+        "https://drive.usercontent.google.com/download?id={}&export=download&confirm=t",
+        CPSAM_GDRIVE_ID
+    );
+
+    if verbose {
+        eprintln!("URL: {}", url);
+    }
+
+    let mut response = client.get(&url).send()?;
+
+    if !response.status().is_success() {
+        return Err(format!("Download failed with status: {}", response.status()).into());
+    }
+
+    // Stream to file chunk by chunk to handle large files
+    let mut file = std::fs::File::create(&dest)?;
+    let size = std::io::copy(&mut response, &mut file)?;
+
+    if verbose {
+        eprintln!("Downloaded {} bytes ({:.0} MB)", size, size as f64 / 1e6);
+    }
+
+    if size < 1_000_000 {
+        // Likely got an error page instead of the model file
+        std::fs::remove_file(&dest).ok();
+        return Err("Download appears to have failed (file too small). \
+            Try downloading manually from Google Drive and placing at the model path.".into());
+    }
+
+    if verbose {
+        eprintln!("Saved model to {}", dest.display());
+    }
+
+    Ok(dest)
 }
 
 #[cfg(test)]
