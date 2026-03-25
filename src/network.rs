@@ -1,1 +1,232 @@
-// Phase 2: ViT-SAM Transformer architecture (candle)
+//! ViT-SAM Transformer architecture for Cellpose.
+//!
+//! Port of cellpose/vit_sam.py — wraps SAM's image encoder from candle-transformers
+//! with a custom readout head for flow + cell probability prediction.
+
+use candle_core::{DType, Device, Result, Tensor};
+use candle_nn::{Module, VarBuilder};
+use candle_transformers::models::segment_anything::image_encoder::ImageEncoderViT;
+
+/// ViT backbone variant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Backbone {
+    VitB,
+    VitL,
+    VitH,
+}
+
+impl Backbone {
+    pub fn embed_dim(self) -> usize {
+        match self {
+            Backbone::VitB => 768,
+            Backbone::VitL => 1024,
+            Backbone::VitH => 1280,
+        }
+    }
+
+    pub fn depth(self) -> usize {
+        match self {
+            Backbone::VitB => 12,
+            Backbone::VitL => 24,
+            Backbone::VitH => 32,
+        }
+    }
+
+    pub fn num_heads(self) -> usize {
+        match self {
+            Backbone::VitB => 12,
+            Backbone::VitL => 16,
+            Backbone::VitH => 16,
+        }
+    }
+}
+
+/// Configuration for the Cellpose-SAM transformer.
+#[derive(Clone, Debug)]
+pub struct TransformerConfig {
+    pub backbone: Backbone,
+    /// Patch size (token spatial resolution). Default: 8.
+    pub ps: usize,
+    /// Number of output channels (dx, dy, cellprob). Default: 3.
+    pub nout: usize,
+    /// Input tile size for position embeddings. Default: 256.
+    pub bsize: usize,
+}
+
+impl Default for TransformerConfig {
+    fn default() -> Self {
+        Self {
+            backbone: Backbone::VitL,
+            ps: 8,
+            nout: 3,
+            bsize: 256,
+        }
+    }
+}
+
+/// Cellpose-SAM transformer model.
+///
+/// Architecture: SAM ImageEncoderViT + custom readout head.
+/// - Encoder: ViT with global attention in all blocks
+/// - Readout: Conv2d(256, nout*ps², 1) → ConvTranspose2d(W2, stride=ps)
+pub struct Transformer {
+    encoder: ImageEncoderViT,
+    out: candle_nn::Conv2d,
+    w2: Tensor,
+    pub diam_labels: f32,
+    pub diam_mean: f32,
+    pub config: TransformerConfig,
+}
+
+impl Transformer {
+    /// Create a new Cellpose-SAM transformer.
+    ///
+    /// `vb` should be a VarBuilder rooted at the model state dict. Weight keys expected:
+    /// - `encoder.patch_embed.proj.{weight,bias}`
+    /// - `encoder.blocks.{i}.{norm1,attn,norm2,mlp}.*`
+    /// - `encoder.neck.{0,1,2,3}.*`
+    /// - `encoder.pos_embed`
+    /// - `out.{weight,bias}`
+    /// - `W2`
+    /// - `diam_labels`, `diam_mean`
+    pub fn new(config: &TransformerConfig, vb: VarBuilder) -> Result<Self> {
+        let bb = config.backbone;
+        let ps = config.ps;
+        let nout = config.nout;
+        let bsize = config.bsize;
+        let img_size = bsize;
+
+        // All block indices → global attention everywhere (window_size=0)
+        let global_attn_indexes: Vec<usize> = (0..bb.depth()).collect();
+
+        let encoder = ImageEncoderViT::new(
+            img_size,
+            ps,
+            3,                // in_chans (RGB)
+            bb.embed_dim(),
+            bb.depth(),
+            bb.num_heads(),
+            256,              // out_chans (neck output)
+            true,             // qkv_bias
+            true,             // use_rel_pos
+            true,             // use_abs_pos
+            14,               // window_size (unused since all blocks are global)
+            &global_attn_indexes,
+            vb.pp("encoder"),
+        )?;
+
+        // Readout head: Conv2d(256, nout * ps², kernel=1)
+        let out = candle_nn::conv2d(
+            256,
+            nout * ps * ps,
+            1,
+            Default::default(),
+            vb.pp("out"),
+        )?;
+
+        // W2: identity matrix reshaped for transposed convolution
+        // Shape: (nout*ps², nout, ps, ps) — non-trainable
+        let w2 = match vb.get((nout * ps * ps, nout, ps, ps), "W2") {
+            Ok(w) => w,
+            Err(_) => {
+                // Build default W2 = eye(nout*ps²) reshaped
+                let eye = Tensor::eye(nout * ps * ps, DType::F32, vb.device())?;
+                eye.reshape((nout * ps * ps, nout, ps, ps))?
+            }
+        };
+
+        // Diameter parameters
+        let diam_labels = match vb.get(1, "diam_labels") {
+            Ok(t) => t.to_vec1::<f32>()?[0],
+            Err(_) => 30.0,
+        };
+        let diam_mean = match vb.get(1, "diam_mean") {
+            Ok(t) => t.to_vec1::<f32>()?[0],
+            Err(_) => 30.0,
+        };
+
+        Ok(Self {
+            encoder,
+            out,
+            w2,
+            diam_labels,
+            diam_mean,
+            config: config.clone(),
+        })
+    }
+
+    /// Run forward pass.
+    ///
+    /// Input:  (batch, 3, H, W)
+    /// Output: ((batch, nout, H, W), (batch, 256)) — predictions and style vector
+    pub fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (b, _c, _h, _w) = x.dims4()?;
+
+        // Encoder: (batch, 3, H, W) → (batch, 256, H/ps, W/ps)
+        let enc = self.encoder.forward(x)?;
+
+        // Readout: Conv2d → (batch, nout*ps², H/ps, W/ps)
+        let x1 = self.out.forward(&enc)?;
+
+        // Transpose convolution with W2: → (batch, nout, H, W)
+        let x1 = x1.conv_transpose2d(
+            &self.w2,
+            0,                  // padding
+            0,                  // output_padding
+            self.config.ps,     // stride
+            1,                  // dilation
+        )?;
+
+        // Style vector: zeros for backward compatibility
+        let device = x.device();
+        let style = Tensor::zeros((b, 256), DType::F32, device)?;
+
+        Ok((x1, style))
+    }
+
+    /// Get the device this model lives on.
+    pub fn device(&self) -> &Device {
+        self.w2.device()
+    }
+}
+
+/// Load a Cellpose-SAM model from a safetensors file.
+///
+/// Use `convert_pth_to_safetensors` to convert PyTorch .pth weights first.
+pub fn load_model(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+    device: &Device,
+) -> Result<Transformer> {
+    let vb = unsafe {
+        VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)?
+    };
+    Transformer::new(config, vb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_defaults() {
+        let cfg = TransformerConfig::default();
+        assert_eq!(cfg.backbone, Backbone::VitL);
+        assert_eq!(cfg.ps, 8);
+        assert_eq!(cfg.nout, 3);
+        assert_eq!(cfg.bsize, 256);
+    }
+
+    #[test]
+    fn test_backbone_params() {
+        assert_eq!(Backbone::VitL.embed_dim(), 1024);
+        assert_eq!(Backbone::VitL.depth(), 24);
+        assert_eq!(Backbone::VitL.num_heads(), 16);
+
+        assert_eq!(Backbone::VitB.embed_dim(), 768);
+        assert_eq!(Backbone::VitB.depth(), 12);
+
+        assert_eq!(Backbone::VitH.embed_dim(), 1280);
+        assert_eq!(Backbone::VitH.depth(), 32);
+    }
+}

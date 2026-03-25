@@ -33,4 +33,10 @@ impl From<ndarray::ShapeError> for CellposeError {
     }
 }
 
+impl From<candle_core::Error> for CellposeError {
+    fn from(e: candle_core::Error) -> Self {
+        CellposeError::Model(e.to_string())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, CellposeError>;

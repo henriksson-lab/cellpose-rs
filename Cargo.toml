@@ -47,5 +47,11 @@ candle-transformers = "0.8"
 # HTTP for model download
 reqwest = { version = "0.12", features = ["blocking"] }
 
+# Parallelism
+rayon = "1.10"
+
+# Download with progress
+hf-hub = "0.4"
+
 [dev-dependencies]
 approx = "0.5"
