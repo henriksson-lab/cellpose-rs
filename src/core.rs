@@ -24,6 +24,16 @@ impl Default for Device {
     }
 }
 
+impl std::fmt::Display for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Device::Cpu => write!(f, "CPU"),
+            Device::Cuda(ordinal) => write!(f, "CUDA:{}", ordinal),
+            Device::Metal => write!(f, "Metal"),
+        }
+    }
+}
+
 impl Device {
     /// Convert to a candle Device.
     pub fn to_candle(&self) -> candle_core::Device {
@@ -36,6 +46,27 @@ impl Device {
                 candle_core::Device::new_metal(0).unwrap_or(candle_core::Device::Cpu)
             }
         }
+    }
+
+    /// Auto-detect the best available device.
+    pub fn auto() -> Self {
+        if Self::cuda_is_available() {
+            Device::Cuda(0)
+        } else if Self::metal_is_available() {
+            Device::Metal
+        } else {
+            Device::Cpu
+        }
+    }
+
+    /// Check if CUDA is available (compiled with `cuda` feature and device is present).
+    pub fn cuda_is_available() -> bool {
+        candle_core::utils::cuda_is_available()
+    }
+
+    /// Check if Metal is available (compiled with `metal` feature on macOS).
+    pub fn metal_is_available() -> bool {
+        candle_core::utils::metal_is_available()
     }
 }
 

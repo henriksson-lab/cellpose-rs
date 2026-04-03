@@ -211,6 +211,18 @@ fn main() {
         cellpose::core::Device::Cpu
     };
 
+    // Warn if GPU requested but not available
+    if cli.use_gpu {
+        let candle_dev = device.to_candle();
+        if candle_dev.is_cpu() {
+            eprintln!("Warning: GPU requested but not available. Falling back to CPU.");
+            eprintln!("  CUDA compiled: {}", cellpose::core::Device::cuda_is_available());
+            eprintln!("  Metal compiled: {}", cellpose::core::Device::metal_is_available());
+            eprintln!("  Build with: cargo build --release --features cuda");
+        }
+    }
+    eprintln!("Device: {}", device);
+
     // ── Load model ───────────────────────────────────────────────────
     eprintln!("Loading model from {} ...", model_path.display());
     let t0 = Instant::now();

@@ -11,10 +11,12 @@ The original Python codebase is in `orig-cellpose/` as reference.
 ## Build Commands
 
 ```bash
-cargo build              # build all crates
-cargo test               # run all tests
-cargo test -p cellpose   # run only library tests
-cargo test test_name     # run a single test by name
+cargo build                          # build all crates (CPU only)
+cargo build --features cuda          # build with CUDA GPU support
+cargo build --features metal         # build with Apple Metal GPU support
+cargo test                           # run all tests
+cargo test -p cellpose               # run only library tests
+cargo test test_name                 # run a single test by name
 cargo run -p cellpose-cli -- --help  # run the CLI
 ```
 

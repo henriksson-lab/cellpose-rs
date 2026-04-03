@@ -9,6 +9,12 @@ license = "BSD-3-Clause"
 name = "cellpose"
 path = "src/main.rs"
 
+[features]
+default = []
+cuda = ["cellpose/cuda"]
+metal = ["cellpose/metal"]
+accelerate = ["cellpose/accelerate"]
+
 [dependencies]
 cellpose = { path = ".." }
 clap = { version = "4", features = ["derive"] }

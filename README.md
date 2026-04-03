@@ -27,8 +27,14 @@ Requires Rust 1.70+.
 git clone https://github.com/your-org/cellpose-rs.git
 cd cellpose-rs
 
-# Build (release mode recommended — ViT-L is slow in debug)
+# CPU-only build
 cargo build --release
+
+# CUDA GPU build (requires CUDA toolkit 12+)
+cargo build --release --features cuda
+
+# Apple Metal GPU build (macOS only)
+cargo build --release --features metal
 ```
 
 ### Model weights
@@ -240,6 +246,17 @@ tests/
   integration_inference.rs     # End-to-end inference tests
 orig-cellpose/       # Original Python cellpose (reference)
 ```
+
+## Benchmarks
+
+Tested on a 512x512 RGB cell image (143 cells detected), ViT-L backbone, single image, `--diameter 30`:
+
+| Device | Model load | Inference | Speedup |
+|--------|-----------|-----------|---------|
+| CPU (Xeon Gold 6138 @ 2.0 GHz) | 1.1s | 248s | 1x |
+| CUDA (Quadro RTX 5000 16 GB) | 0.4s | 45s | 5.5x |
+
+Inference time includes tiling, normalization, network forward pass, flow dynamics, and mask computation. First CUDA run may be slower due to kernel JIT compilation.
 
 ## Roadmap
 
