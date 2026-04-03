@@ -162,20 +162,33 @@ impl Transformer {
     pub fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, _c, _h, _w) = x.dims4()?;
 
-        // Encoder: (batch, 3, H, W) → (batch, 256, H/ps, W/ps)
-        let enc = self.encoder.forward(x)?;
+        // Process each sample individually to avoid pos_embed broadcast issues
+        // in candle's SAM encoder, then concatenate results.
+        let ps = self.config.ps;
 
-        // Readout: Conv2d → (batch, nout*ps², H/ps, W/ps)
-        let x1 = self.out.forward(&enc)?;
+        let mut preds = Vec::with_capacity(b);
+        for i in 0..b {
+            let xi = x.narrow(0, i, 1)?;
 
-        // Transpose convolution with W2: → (batch, nout, H, W)
-        let x1 = x1.conv_transpose2d(
-            &self.w2,
-            0,                  // padding
-            0,                  // output_padding
-            self.config.ps,     // stride
-            1,                  // dilation
-        )?;
+            // Encoder: (1, 3, H, W) → (1, 256, H/ps, W/ps)
+            let enc = self.encoder.forward(&xi)?;
+
+            // Readout: Conv2d → (1, nout*ps², H/ps, W/ps)
+            let x1 = self.out.forward(&enc)?;
+
+            // Transpose convolution with W2: → (1, nout, H, W)
+            let x1 = x1.conv_transpose2d(
+                &self.w2,
+                0,                  // padding
+                0,                  // output_padding
+                ps,                 // stride
+                1,                  // dilation
+            )?;
+
+            preds.push(x1);
+        }
+
+        let x1 = Tensor::cat(&preds, 0)?;
 
         // Style vector: zeros for backward compatibility
         let device = x.device();
@@ -225,7 +238,7 @@ pub fn default_model_dir() -> std::path::PathBuf {
 
 /// Default path for the CP-SAM model.
 pub fn default_model_path() -> std::path::PathBuf {
-    default_model_dir().join("cpsam.pth")
+    default_model_dir().join("cpsam_global.safetensors")
 }
 
 /// Google Drive file ID for the default CP-SAM model.

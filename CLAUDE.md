@@ -27,32 +27,42 @@ src/
   error.rs         # CellposeError, Result type
   transforms.rs    # image normalization, tiling, conversion, resizing
   io.rs            # image I/O (TIFF, PNG), file discovery
-  core.rs          # device management (stub — Phase 2)
-  dynamics.rs      # flow diffusion, mask computation (stub — Phase 2)
-  network.rs       # ViT-SAM architecture in candle (stub — Phase 2)
-  models.rs        # CellposeModel pub API (stub — Phase 2)
-  utils.rs         # mask post-processing (stub — Phase 2)
-  metrics.rs       # evaluation metrics (stub — Phase 5)
-  train.rs         # training pipeline (stub — Phase 4)
+  core.rs          # device management, tiled network execution
+  dynamics.rs      # flow diffusion, Euler integration, mask computation
+  network.rs       # ViT-SAM architecture in candle
+  models.rs        # CellposeModel pub API (2D + 3D inference)
+  utils.rs         # mask post-processing, hole filling, stitching
+  metrics.rs       # evaluation metrics (stub)
+  train.rs         # training pipeline (stub)
 cellpose-cli/      # binary crate
   Cargo.toml
   src/main.rs      # clap-based CLI (basic scaffold)
+tests/
+  integration_demo_images.rs  # I/O + transforms on real demo images
+  integration_inference.rs    # end-to-end inference tests (requires model weights)
 ```
 
 ## Module Mapping: Python → Rust
 
 | Python | Rust | Status |
 |--------|------|--------|
-| `transforms.py` | `transforms.rs` | Implemented: normalize99, normalize_img, convert_image, make_tiles, average_tiles, pad_image_nd, resize_image_2d, taper_mask |
-| `io.py` | `io.rs` | Implemented: imread (TIFF+PNG), imsave, get_image_files, save_masks, imread_2d, imread_3d |
-| `models.py` | `models.rs` | Stub |
-| `vit_sam.py` | `network.rs` | Stub |
-| `core.py` | `core.rs` | Device enum only |
-| `dynamics.py` | `dynamics.rs` | Stub |
-| `utils.py` | `utils.rs` | Stub |
+| `transforms.py` | `transforms.rs` | Implemented |
+| `io.py` | `io.rs` | Implemented |
+| `models.py` | `models.rs` | Implemented (2D full, 3D per-slice) |
+| `vit_sam.py` | `network.rs` | Implemented |
+| `core.py` | `core.rs` | Implemented (run_net, run_3d) |
+| `dynamics.py` | `dynamics.rs` | Implemented |
+| `utils.py` | `utils.rs` | Implemented |
 | `metrics.py` | `metrics.rs` | Stub |
 | `train.py` | `train.rs` | Stub |
 | `cli.py` | `cellpose-cli/main.rs` | Basic scaffold |
+
+## Model Weights
+
+The pretrained CP-SAM model must be at `~/.cellpose/models/cpsam_global.safetensors`.
+This file is created by interpolating rel_pos embeddings from the original `cpsam.safetensors`
+to support all-global attention (matching Python cellpose behavior), since candle's SAM
+implementation does not support runtime rel_pos interpolation.
 
 ## Key Dependencies
 
