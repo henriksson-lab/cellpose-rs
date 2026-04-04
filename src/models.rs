@@ -249,61 +249,24 @@ impl CellposeModel {
             return Ok(Vec::new());
         }
 
-        // Check if images need internal tiling (larger than model bsize).
-        // If so, fall back to per-image eval() since the network's position
-        // embeddings are sized for bsize×bsize.
-        let first_shape = imgs[0].shape();
-        let (first_h, first_w) = if first_shape.len() == 3 {
-            (first_shape[0], first_shape[1])
-        } else {
-            (first_shape[0], first_shape[1])
-        };
-        let rescale = if let Some(diameter) = params.diameter {
-            self.diam_mean / diameter
-        } else {
-            1.0
-        };
-        let scaled_h = ((first_h as f32) * rescale).round() as usize;
-        let scaled_w = ((first_w as f32) * rescale).round() as usize;
-        if scaled_h > params.bsize || scaled_w > params.bsize {
-            // Images need internal tiling — use per-image eval
-            let mut results = Vec::with_capacity(imgs.len());
-            for img in imgs {
-                results.push(self.eval(img, params)?);
-            }
-            return Ok(results);
-        }
-
-        // Convert all images to (H, W, 3) and check they're the same size
-        let mut converted: Vec<_> = Vec::with_capacity(imgs.len());
-        for img in imgs {
-            let c = transforms::convert_image(img, params.channel_axis, None, false)?;
-            converted.push(c);
-        }
-        let shape0 = converted[0].shape();
-        let (ly, lx) = (shape0[0], shape0[1]);
-
-        // Compute rescale
-        let rescale = if let Some(diameter) = params.diameter {
-            self.diam_mean / diameter
-        } else {
-            1.0
-        };
-
-        let batch_size = imgs.len();
+        let n_imgs = imgs.len();
         let norm_params = params.normalize_params.clone().unwrap_or_default();
-
-        // Build (N, 3, Ly_s, Lx_s) tensor
-        let (ly_s, lx_s) = if (rescale - 1.0).abs() > 1e-4 {
-            (((ly as f32) * rescale).round() as usize,
-             ((lx as f32) * rescale).round() as usize)
+        let rescale = if let Some(diameter) = params.diameter {
+            self.diam_mean / diameter
         } else {
-            (ly, lx)
+            1.0
         };
 
-        let mut batch_nchw = Array4::<f32>::zeros((batch_size, 3, ly_s, lx_s));
-        for (b, img_conv) in converted.iter().enumerate() {
-            // Transpose to (3, H, W)
+        // Convert and preprocess all images
+        let mut preprocessed: Vec<ndarray::Array3<f32>> = Vec::with_capacity(n_imgs);
+        let mut ly = 0usize;
+        let mut lx = 0usize;
+        for img in imgs {
+            let img_conv = transforms::convert_image(img, params.channel_axis, None, false)?;
+            if ly == 0 {
+                ly = img_conv.shape()[0];
+                lx = img_conv.shape()[1];
+            }
             let mut single = ndarray::Array3::<f32>::zeros((3, ly, lx));
             for yi in 0..ly {
                 for xi in 0..lx {
@@ -312,8 +275,6 @@ impl CellposeModel {
                     }
                 }
             }
-
-            // Normalize
             if norm_params.normalize {
                 let img_dyn = single.clone().insert_axis(ndarray::Axis(0)).into_dyn();
                 let img_norm = transforms::normalize_img(&img_dyn, &norm_params)?;
@@ -321,70 +282,140 @@ impl CellposeModel {
                     .map_err(|e| CellposeError::Shape(e.to_string()))?;
                 single = s4.index_axis(ndarray::Axis(0), 0).to_owned();
             }
-
-            // Rescale
             if (rescale - 1.0).abs() > 1e-4 {
+                let ly_s = ((ly as f32) * rescale).round() as usize;
+                let lx_s = ((lx as f32) * rescale).round() as usize;
+                let mut resized = ndarray::Array3::<f32>::zeros((3, ly_s, lx_s));
                 for c in 0..3 {
                     let slice = single.slice(s![c, .., ..]).to_owned();
-                    let resized = transforms::resize_image_2d(&slice, ly_s, lx_s);
-                    batch_nchw.slice_mut(s![b, c, .., ..]).assign(&resized);
+                    let r = transforms::resize_image_2d(&slice, ly_s, lx_s);
+                    resized.slice_mut(s![c, .., ..]).assign(&r);
                 }
+                preprocessed.push(resized);
             } else {
-                batch_nchw.slice_mut(s![b, .., .., ..]).assign(&single);
+                preprocessed.push(single);
             }
         }
 
-        // Single batched forward pass through the network
+        let (ly_s, lx_s) = (preprocessed[0].shape()[1], preprocessed[0].shape()[2]);
+        let bsize = params.bsize;
+        let nout = self.net.config.nout;
         let device = self.net.device();
-        let vec: Vec<f32> = batch_nchw.iter().cloned().collect();
+        let model_dtype = self.net.w2_dtype();
+        let needs_tiling = ly_s > bsize || lx_s > bsize;
+
+        // Create internal tiles for each image and collect them all
+        // For images <= bsize, there's exactly 1 tile (the image itself).
+        struct ImageTiling {
+            ysub: Vec<[usize; 2]>,
+            xsub: Vec<[usize; 2]>,
+            tile_ly: usize,
+            tile_lx: usize,
+            ntiles: usize,
+        }
+
+        let mut all_tiles: Vec<f32> = Vec::new();
+        let mut image_tilings: Vec<ImageTiling> = Vec::with_capacity(n_imgs);
+        let mut tile_h = 0usize;
+        let mut tile_w = 0usize;
+
+        for img in &preprocessed {
+            if needs_tiling {
+                let tiles = transforms::make_tiles(img, bsize, params.augment, params.tile_overlap);
+                let (ny, nx, nchan, th, tw) = tiles.img.dim();
+                tile_h = th;
+                tile_w = tw;
+                let ntiles = ny * nx;
+                // Flatten tiles to (ntiles, nchan, th, tw) and append
+                let flat = tiles.img.into_shape_with_order((ntiles, nchan, th, tw))
+                    .map_err(|e| CellposeError::Shape(e.to_string()))?;
+                all_tiles.extend(flat.iter());
+                image_tilings.push(ImageTiling {
+                    ysub: tiles.ysub,
+                    xsub: tiles.xsub,
+                    tile_ly: tiles.ly,
+                    tile_lx: tiles.lx,
+                    ntiles,
+                });
+            } else {
+                // Single tile = the whole image, possibly padded to bsize
+                tile_h = bsize.max(ly_s);
+                tile_w = bsize.max(lx_s);
+                let mut padded = ndarray::Array3::<f32>::zeros((3, tile_h, tile_w));
+                padded.slice_mut(s![.., ..ly_s, ..lx_s]).assign(img);
+                all_tiles.extend(padded.iter());
+                image_tilings.push(ImageTiling {
+                    ysub: vec![[0, ly_s]],
+                    xsub: vec![[0, lx_s]],
+                    tile_ly: ly_s,
+                    tile_lx: lx_s,
+                    ntiles: 1,
+                });
+            }
+        }
+
+        let total_tiles = all_tiles.len() / (3 * tile_h * tile_w);
+
+        // Batched forward pass — all tiles from all images in one go
         let mut batch_tensor = candle_core::Tensor::from_vec(
-            vec, (batch_size, 3, ly_s, lx_s), device,
+            all_tiles, (total_tiles, 3, tile_h, tile_w), device,
         ).map_err(|e| CellposeError::Model(e.to_string()))?;
 
-        // Cast to fp16 if model uses it
-        if self.use_fp16 {
-            batch_tensor = batch_tensor.to_dtype(candle_core::DType::F16)
+        if model_dtype != candle_core::DType::F32 {
+            batch_tensor = batch_tensor.to_dtype(model_dtype)
                 .map_err(|e| CellposeError::Model(e.to_string()))?;
         }
 
         let (pred, _style) = self.net.forward(&batch_tensor)
             .map_err(|e| CellposeError::Inference(e.to_string()))?;
 
-        // Cast back to f32 and copy predictions to CPU
-        let pred_f32 = if self.use_fp16 {
+        let pred_f32 = if model_dtype != candle_core::DType::F32 {
             pred.to_dtype(candle_core::DType::F32)
                 .map_err(|e| CellposeError::Model(e.to_string()))?
         } else {
             pred
         };
-        let nout = self.net.config.nout;
+
         let pred_data: Vec<f32> = pred_f32.flatten_all()
             .map_err(|e| CellposeError::Model(e.to_string()))?
             .to_vec1()
             .map_err(|e| CellposeError::Model(e.to_string()))?;
-        let pred_arr = Array4::from_shape_vec(
-            (batch_size, nout, ly_s, lx_s), pred_data,
+        let pred_arr = ndarray::Array4::from_shape_vec(
+            (total_tiles, nout, tile_h, tile_w), pred_data,
         ).map_err(|e| CellposeError::Shape(e.to_string()))?;
 
-        // Compute masks for each image in parallel
+        // Scatter tile outputs back per image and average_tiles
         let niter = params.niter.unwrap_or_else(|| {
             (200.0 * (self.diam_mean / 30.0).max(1.0)) as usize
         });
         let candle_device = self.device.to_candle();
 
-        // Run GPU Euler integration sequentially (one at a time to avoid GPU contention),
-        // then run CPU dynamics (flow QC, etc.) in parallel via rayon.
+        let mut tile_offset = 0usize;
+        let mut per_image: Vec<(Array3<f32>, Array2<f32>, Array2<i32>)> = Vec::with_capacity(n_imgs);
 
-        // Step 1: Extract dp/cellprob and run GPU Euler for each image sequentially
-        let mut per_image: Vec<(Array3<f32>, Array2<f32>, Array2<i32>)> = Vec::with_capacity(batch_size);
-        for b in 0..batch_size {
+        for tiling in &image_tilings {
+            let nt = tiling.ntiles;
+            // Extract this image's tile outputs
+            let tile_outputs = pred_arr.slice(s![tile_offset..tile_offset + nt, .., .., ..]).to_owned();
+            tile_offset += nt;
+
+            // Average tiles back to image size
+            let yf = transforms::average_tiles(
+                &tile_outputs,
+                &tiling.ysub,
+                &tiling.xsub,
+                tiling.tile_ly,
+                tiling.tile_lx,
+            );
+
+            // Extract dp and cellprob (crop to actual scaled size)
             let mut dp = Array3::<f32>::zeros((2, ly_s, lx_s));
             let mut cellprob = Array2::<f32>::zeros((ly_s, lx_s));
             for yi in 0..ly_s {
                 for xi in 0..lx_s {
-                    dp[[0, yi, xi]] = pred_arr[[b, 0, yi, xi]];
-                    dp[[1, yi, xi]] = pred_arr[[b, 1, yi, xi]];
-                    cellprob[[yi, xi]] = pred_arr[[b, nout - 1, yi, xi]];
+                    dp[[0, yi, xi]] = yf[[0, yi, xi]];
+                    dp[[1, yi, xi]] = yf[[1, yi, xi]];
+                    cellprob[[yi, xi]] = yf[[nout - 1, yi, xi]];
                 }
             }
 
@@ -406,7 +437,7 @@ impl CellposeModel {
             per_image.push((dp, cellprob, masks));
         }
 
-        // Step 2: Post-process in parallel (CPU-only: fill holes, resize)
+        // Post-process in parallel
         let results: Vec<Result<EvalOutput>> = per_image.into_par_iter().map(|(dp, cellprob, masks)| {
             let masks = if params.compute_masks {
                 utils::fill_holes_and_remove_small_masks(&masks, params.min_size)
