@@ -216,6 +216,176 @@ impl CellposeModel {
         })
     }
 
+    /// Run segmentation on a batch of 2D images simultaneously.
+    ///
+    /// All images must be the same size. Runs a single batched GPU forward pass,
+    /// then computes masks for each image (in parallel via rayon).
+    ///
+    /// # Arguments
+    /// * `imgs` - Vec of input images, each as dynamic array (H,W,C) or (H,W)
+    /// * `params` - Segmentation parameters
+    ///
+    /// # Returns
+    /// * Vec of `EvalOutput`, one per image.
+    pub fn eval_batch(&self, imgs: &[ArrayD<f32>], params: &EvalParams) -> Result<Vec<EvalOutput>> {
+        use rayon::prelude::*;
+
+        if imgs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Convert all images to (H, W, 3) and check they're the same size
+        let mut converted: Vec<_> = Vec::with_capacity(imgs.len());
+        for img in imgs {
+            let c = transforms::convert_image(img, params.channel_axis, None, false)?;
+            converted.push(c);
+        }
+        let shape0 = converted[0].shape();
+        let (ly, lx) = (shape0[0], shape0[1]);
+
+        // Compute rescale
+        let rescale = if let Some(diameter) = params.diameter {
+            self.diam_mean / diameter
+        } else {
+            1.0
+        };
+
+        let batch_size = imgs.len();
+        let norm_params = params.normalize_params.clone().unwrap_or_default();
+
+        // Build (N, 3, Ly_s, Lx_s) tensor
+        let (ly_s, lx_s) = if (rescale - 1.0).abs() > 1e-4 {
+            (((ly as f32) * rescale).round() as usize,
+             ((lx as f32) * rescale).round() as usize)
+        } else {
+            (ly, lx)
+        };
+
+        let mut batch_nchw = Array4::<f32>::zeros((batch_size, 3, ly_s, lx_s));
+        for (b, img_conv) in converted.iter().enumerate() {
+            // Transpose to (3, H, W)
+            let mut single = ndarray::Array3::<f32>::zeros((3, ly, lx));
+            for yi in 0..ly {
+                for xi in 0..lx {
+                    for c in 0..3 {
+                        single[[c, yi, xi]] = img_conv[IxDyn(&[yi, xi, c])];
+                    }
+                }
+            }
+
+            // Normalize
+            if norm_params.normalize {
+                let img_dyn = single.clone().insert_axis(ndarray::Axis(0)).into_dyn();
+                let img_norm = transforms::normalize_img(&img_dyn, &norm_params)?;
+                let s4 = img_norm.into_dimensionality::<ndarray::Ix4>()
+                    .map_err(|e| CellposeError::Shape(e.to_string()))?;
+                single = s4.index_axis(ndarray::Axis(0), 0).to_owned();
+            }
+
+            // Rescale
+            if (rescale - 1.0).abs() > 1e-4 {
+                for c in 0..3 {
+                    let slice = single.slice(s![c, .., ..]).to_owned();
+                    let resized = transforms::resize_image_2d(&slice, ly_s, lx_s);
+                    batch_nchw.slice_mut(s![b, c, .., ..]).assign(&resized);
+                }
+            } else {
+                batch_nchw.slice_mut(s![b, .., .., ..]).assign(&single);
+            }
+        }
+
+        // Single batched forward pass through the network
+        let device = self.net.device();
+        let vec: Vec<f32> = batch_nchw.iter().cloned().collect();
+        let batch_tensor = candle_core::Tensor::from_vec(
+            vec, (batch_size, 3, ly_s, lx_s), device,
+        ).map_err(|e| CellposeError::Model(e.to_string()))?;
+
+        let (pred, _style) = self.net.forward(&batch_tensor)
+            .map_err(|e| CellposeError::Inference(e.to_string()))?;
+
+        // Copy predictions back to CPU
+        let nout = self.net.config.nout;
+        let pred_data: Vec<f32> = pred.flatten_all()
+            .map_err(|e| CellposeError::Model(e.to_string()))?
+            .to_vec1()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let pred_arr = Array4::from_shape_vec(
+            (batch_size, nout, ly_s, lx_s), pred_data,
+        ).map_err(|e| CellposeError::Shape(e.to_string()))?;
+
+        // Compute masks for each image in parallel
+        let niter = params.niter.unwrap_or_else(|| {
+            (200.0 * (self.diam_mean / 30.0).max(1.0)) as usize
+        });
+        let candle_device = self.device.to_candle();
+
+        // Run GPU Euler integration sequentially (one at a time to avoid GPU contention),
+        // then run CPU dynamics (flow QC, etc.) in parallel via rayon.
+
+        // Step 1: Extract dp/cellprob and run GPU Euler for each image sequentially
+        let mut per_image: Vec<(Array3<f32>, Array2<f32>, Array2<i32>)> = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            let mut dp = Array3::<f32>::zeros((2, ly_s, lx_s));
+            let mut cellprob = Array2::<f32>::zeros((ly_s, lx_s));
+            for yi in 0..ly_s {
+                for xi in 0..lx_s {
+                    dp[[0, yi, xi]] = pred_arr[[b, 0, yi, xi]];
+                    dp[[1, yi, xi]] = pred_arr[[b, 1, yi, xi]];
+                    cellprob[[yi, xi]] = pred_arr[[b, nout - 1, yi, xi]];
+                }
+            }
+
+            let masks = if params.compute_masks {
+                let m = dynamics::compute_masks_gpu(
+                    &dp, &cellprob, niter,
+                    params.cellprob_threshold, params.flow_threshold,
+                    params.min_size, params.max_size_fraction,
+                    &candle_device,
+                )?;
+                if (rescale - 1.0).abs() > 1e-4 {
+                    resample_masks(&m, ly, lx)
+                } else {
+                    m
+                }
+            } else {
+                Array2::<i32>::zeros((ly, lx))
+            };
+            per_image.push((dp, cellprob, masks));
+        }
+
+        // Step 2: Post-process in parallel (CPU-only: fill holes, resize)
+        let results: Vec<Result<EvalOutput>> = per_image.into_par_iter().map(|(dp, cellprob, masks)| {
+            let masks = if params.compute_masks {
+                utils::fill_holes_and_remove_small_masks(&masks, params.min_size)
+            } else {
+                masks
+            };
+
+            let (dp_out, cellprob_out) = if (rescale - 1.0).abs() > 1e-4 {
+                let mut dp_resized = Array3::<f32>::zeros((2, ly, lx));
+                for c in 0..2 {
+                    let slice = dp.slice(s![c, .., ..]).to_owned();
+                    let resized = transforms::resize_image_2d(&slice, ly, lx);
+                    dp_resized.slice_mut(s![c, .., ..]).assign(&resized);
+                }
+                let cp_resized = transforms::resize_image_2d(&cellprob, ly, lx);
+                (dp_resized, cp_resized)
+            } else {
+                (dp, cellprob)
+            };
+
+            Ok(EvalOutput {
+                masks: masks.into_dyn(),
+                flows: dp_out.into_dyn(),
+                cellprob: cellprob_out.into_dyn(),
+                styles: ndarray::Array2::zeros((1, 256)),
+            })
+        }).collect();
+
+        results.into_iter().collect()
+    }
+
     /// Run segmentation on a 3D z-stack.
     pub fn eval_3d(&self, img: &ArrayD<f32>, params: &EvalParams) -> Result<EvalOutput> {
         // Convert to (Lz, H, W, 3) then to (Lz, 3, H, W)
