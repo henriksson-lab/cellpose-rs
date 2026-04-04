@@ -47,6 +47,9 @@ candle-transformers = "0.8"
 # HTTP for model download
 reqwest = { version = "0.12", features = ["blocking"] }
 
+# Random number generation
+rand = "0.9"
+
 # Parallelism
 rayon = "1.10"
 

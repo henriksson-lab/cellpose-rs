@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ndarray::{s, Array2, Array3, Array4, ArrayD, IxDyn};
 
-use crate::core;
+use crate::core::{self, ProgressFn};
 use crate::dynamics;
 use crate::error::{CellposeError, Result};
 use crate::network::{Transformer, TransformerConfig};
@@ -133,13 +133,14 @@ impl CellposeModel {
         }
 
         // Run network
-        let (yf, styles) = core::run_net(
+        let (yf, styles) = core::run_net_with_progress(
             &self.net,
             &img_nchw,
             params.batch_size,
             params.augment,
             params.tile_overlap,
             params.bsize,
+            params.progress.as_ref(),
         )?;
 
         // Extract dP and cellprob from network output
@@ -164,7 +165,8 @@ impl CellposeModel {
         });
 
         let masks = if params.compute_masks {
-            let m = dynamics::compute_masks(
+            let candle_device = self.device.to_candle();
+            let m = dynamics::compute_masks_gpu(
                 &dp,
                 &cellprob,
                 niter,
@@ -172,6 +174,7 @@ impl CellposeModel {
                 params.flow_threshold,
                 params.min_size,
                 params.max_size_fraction,
+                &candle_device,
             )?;
 
             // Resample masks back to original size if rescaled
@@ -242,13 +245,14 @@ impl CellposeModel {
         }
 
         // Run 3D inference
-        let (yf, styles) = core::run_3d(
+        let (yf, styles) = core::run_3d_with_progress(
             &self.net,
             &img_nchw,
             params.batch_size,
             params.augment,
             params.tile_overlap,
             params.bsize,
+            params.progress.as_ref(),
         )?;
 
         // yf is (Lz, 4, Ly, Lx) with [dZ, dY, dX, cellprob]
@@ -327,7 +331,7 @@ impl CellposeModel {
 }
 
 /// Parameters for segmentation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EvalParams {
     /// Cell diameter in pixels. Used to compute rescaling: scale = diam_mean / diameter.
     /// None = no rescaling.
@@ -360,6 +364,8 @@ pub struct EvalParams {
     pub z_axis: Option<usize>,
     /// IoU threshold for stitching 2D masks across z-slices (0 = no stitching).
     pub stitch_threshold: f32,
+    /// Optional progress callback: receives (tiles_completed, total_tiles).
+    pub progress: Option<ProgressFn>,
 }
 
 impl Default for EvalParams {
@@ -380,6 +386,7 @@ impl Default for EvalParams {
             channel_axis: None,
             z_axis: None,
             stitch_threshold: 0.0,
+            progress: None,
         }
     }
 }

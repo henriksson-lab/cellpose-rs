@@ -19,6 +19,9 @@ pub enum CellposeError {
 
     #[error("Normalization error: {0}")]
     Normalization(String),
+
+    #[error("Compute error: {0}")]
+    Compute(String),
 }
 
 impl From<image::ImageError> for CellposeError {

@@ -228,6 +228,26 @@ pub fn load_model(
     Transformer::new(config, vb)
 }
 
+/// Load a Cellpose-SAM model with mutable parameters for training.
+///
+/// Returns the model and its VarMap (for optimizer and saving).
+pub fn load_model_for_training(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+    device: &Device,
+) -> Result<(Transformer, candle_nn::VarMap)> {
+    let mut var_map = candle_nn::VarMap::new();
+
+    // Load pretrained weights into VarMap
+    var_map.load(path)?;
+
+    // Build model from VarMap
+    let vb = candle_nn::VarBuilder::from_varmap(&var_map, DType::F32, device);
+    let net = Transformer::new(config, vb)?;
+
+    Ok((net, var_map))
+}
+
 /// Default model directory (~/.cellpose/models/).
 pub fn default_model_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME")

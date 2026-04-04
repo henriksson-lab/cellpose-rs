@@ -1,7 +1,9 @@
 use clap::Parser;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
+use indicatif::{ProgressBar, ProgressStyle};
 use ndarray::{Array2, Array3, IxDyn};
 
 #[derive(Parser, Debug)]
@@ -141,6 +143,40 @@ struct Cli {
     #[arg(long)]
     savedir: Option<String>,
 
+    // ── Training ──────────────────────────────────────────────────────
+
+    /// Enable training mode (fine-tune on images in --dir)
+    #[arg(long)]
+    train: bool,
+
+    /// Test data directory (for validation during training)
+    #[arg(long)]
+    test_dir: Option<String>,
+
+    /// Suffix for mask files (default: _masks)
+    #[arg(long, default_value = "_masks")]
+    mask_filter: String,
+
+    /// Learning rate (default: 1e-5)
+    #[arg(long, default_value_t = 1e-5)]
+    learning_rate: f64,
+
+    /// Number of training epochs (default: 100)
+    #[arg(long, default_value_t = 100)]
+    n_epochs: usize,
+
+    /// Weight decay (default: 0.1)
+    #[arg(long, default_value_t = 0.1)]
+    weight_decay: f64,
+
+    /// Save checkpoint every N epochs (default: 100)
+    #[arg(long, default_value_t = 100)]
+    save_every: usize,
+
+    /// Name for saved model
+    #[arg(long)]
+    model_name_out: Option<String>,
+
     // ── Misc ─────────────────────────────────────────────────────────
 
     /// Show verbose output
@@ -235,6 +271,90 @@ fn main() {
     };
     eprintln!("Model loaded in {:.1}s (diam_mean={:.1})", t0.elapsed().as_secs_f64(), model.diam_mean);
 
+    // ── Training mode ────────────────────────────────────────────────
+    if cli.train {
+        let train_dir = cli.dir.as_ref().unwrap_or_else(|| {
+            eprintln!("Error: --dir is required for training");
+            std::process::exit(1);
+        });
+
+        eprintln!("Loading training data from {} ...", train_dir);
+        let (train_imgs, train_lbls, train_flows, train_diams) =
+            match cellpose::train::load_train_data(
+                Path::new(train_dir),
+                &cli.mask_filter,
+                5,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Error loading training data: {}", e);
+                    std::process::exit(1);
+                }
+            };
+        eprintln!("Loaded {} training images", train_imgs.len());
+
+        // Load test data if provided
+        let test_data = cli.test_dir.as_ref().map(|td| {
+            cellpose::train::load_train_data(Path::new(td), &cli.mask_filter, 1)
+                .unwrap_or_else(|e| {
+                    eprintln!("Warning: failed to load test data: {}", e);
+                    (vec![], vec![], vec![], vec![])
+                })
+        });
+        let (test_imgs, test_lbls, test_flows, _test_diams) = match &test_data {
+            Some((i, l, f, d)) => (Some(i.as_slice()), Some(l.as_slice()), Some(f.as_slice()), Some(d.as_slice())),
+            None => (None, None, None, None),
+        };
+
+        let save_dir = cli.savedir.as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(train_dir).join("models"));
+
+        let train_config = cellpose::TrainConfig {
+            learning_rate: cli.learning_rate,
+            weight_decay: cli.weight_decay,
+            n_epochs: cli.n_epochs,
+            save_every: cli.save_every,
+            model_name: cli.model_name_out.clone(),
+            mask_filter: cli.mask_filter.clone(),
+            ..Default::default()
+        };
+
+        let device = if cli.use_gpu {
+            if cli.gpu_device == "mps" {
+                cellpose::core::Device::Metal
+            } else {
+                let ordinal: usize = cli.gpu_device.parse().unwrap_or(0);
+                cellpose::core::Device::Cuda(ordinal)
+            }
+        } else {
+            cellpose::core::Device::Cpu
+        };
+
+        match cellpose::train::train_seg(
+            &model_path,
+            &train_imgs,
+            &train_lbls,
+            &train_flows,
+            &train_diams,
+            test_imgs,
+            test_lbls.map(|_| test_lbls.unwrap()),
+            test_flows,
+            &train_config,
+            &device,
+            &save_dir,
+        ) {
+            Ok(path) => {
+                eprintln!("Training complete. Model saved to: {}", path.display());
+            }
+            Err(e) => {
+                eprintln!("Training error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // ── Build eval params ────────────────────────────────────────────
     let normalize_params = if cli.no_norm {
         Some(cellpose::transforms::NormalizeParams {
@@ -306,31 +426,50 @@ fn main() {
 
     for (idx, path) in image_files.iter().enumerate() {
         let fname = path.file_name().unwrap_or_default().to_string_lossy();
-        eprint!("[{}/{}] {} ... ", idx + 1, image_files.len(), fname);
+        eprintln!("[{}/{}] {}", idx + 1, image_files.len(), fname);
 
         // Read image
         let img = match cellpose::io::imread(path) {
             Ok(img) => img,
             Err(e) => {
-                eprintln!("read error: {}", e);
+                eprintln!("  read error: {}", e);
                 continue;
             }
         };
 
         let img_shape = img.shape().to_vec();
 
+        // Set up progress bar for tile-level progress
+        let pb = ProgressBar::new(0);
+        pb.set_style(
+            ProgressStyle::default_bar()
+                .template("  {spinner:.green} [{bar:30.cyan/dim}] {pos}/{len} tiles ({eta})")
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .progress_chars("=>-"),
+        );
+        let pb_clone = pb.clone();
+        let progress_fn: cellpose::ProgressFn = Arc::new(move |done, total| {
+            pb_clone.set_length(total as u64);
+            pb_clone.set_position(done as u64);
+        });
+
+        let mut params_with_progress = params.clone();
+        params_with_progress.progress = Some(progress_fn);
+
         // Run segmentation
         let t0 = Instant::now();
         let result = if cli.do_3d {
-            model.eval_3d(&img, &params)
+            model.eval_3d(&img, &params_with_progress)
         } else {
-            model.eval(&img, &params)
+            model.eval(&img, &params_with_progress)
         };
+
+        pb.finish_and_clear();
 
         let output = match result {
             Ok(o) => o,
             Err(e) => {
-                eprintln!("segmentation error: {}", e);
+                eprintln!("  segmentation error: {}", e);
                 continue;
             }
         };
@@ -338,7 +477,7 @@ fn main() {
         let elapsed = t0.elapsed().as_secs_f64();
         let n_cells = output.masks.iter().copied().max().unwrap_or(0);
         total_cells += n_cells as u64;
-        eprintln!("{} cells ({:.1}s)", n_cells, elapsed);
+        eprintln!("  {} cells ({:.1}s)", n_cells, elapsed);
 
         // ── Determine output directory ───────────────────────────────
         let save_dir = cli.savedir.as_ref()

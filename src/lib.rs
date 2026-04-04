@@ -15,3 +15,5 @@ pub mod train;
 pub use error::{CellposeError, Result};
 pub use models::{CellposeModel, EvalParams, EvalOutput};
 pub use network::{Backbone, TransformerConfig};
+pub use core::ProgressFn;
+pub use train::TrainConfig;

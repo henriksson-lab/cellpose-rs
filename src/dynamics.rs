@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use candle_core::{DType, Tensor};
 use ndarray::{Array1, Array2, Array3};
 
 use crate::error::{CellposeError, Result};
@@ -114,6 +115,269 @@ pub fn compute_masks(
     }
 
     Ok(mask)
+}
+
+/// GPU-accelerated version of `compute_masks`.
+///
+/// Same algorithm as `compute_masks`, but the expensive Euler integration
+/// (`follow_flows`) runs on GPU using candle tensors, parallelizing across
+/// all foreground pixels simultaneously.
+///
+/// Falls back to CPU `compute_masks` if `device` is CPU.
+pub fn compute_masks_gpu(
+    dp: &Array3<f32>,
+    cellprob: &Array2<f32>,
+    niter: usize,
+    cellprob_threshold: f32,
+    flow_threshold: f32,
+    min_size: i32,
+    max_size_fraction: f32,
+    device: &candle_core::Device,
+) -> Result<Array2<i32>> {
+    // Fall back to CPU version if device is CPU
+    if matches!(device, candle_core::Device::Cpu) {
+        return compute_masks(dp, cellprob, niter, cellprob_threshold, flow_threshold, min_size, max_size_fraction);
+    }
+
+    let (h, w) = (cellprob.nrows(), cellprob.ncols());
+
+    if dp.shape() != [2, h, w] {
+        return Err(CellposeError::Shape(format!(
+            "dp shape {:?} does not match cellprob shape ({}, {})",
+            dp.shape(), h, w
+        )));
+    }
+
+    // Find pixels above threshold
+    let mut inds: Vec<(usize, usize)> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            if cellprob[[y, x]] > cellprob_threshold {
+                inds.push((y, x));
+            }
+        }
+    }
+
+    if inds.is_empty() {
+        return Ok(Array2::<i32>::zeros((h, w)));
+    }
+
+    // Mask the flow field
+    let mut dp_masked = dp.clone();
+    for y in 0..h {
+        for x in 0..w {
+            if cellprob[[y, x]] <= cellprob_threshold {
+                dp_masked[[0, y, x]] = 0.0;
+                dp_masked[[1, y, x]] = 0.0;
+            } else {
+                dp_masked[[0, y, x]] /= 5.0;
+                dp_masked[[1, y, x]] /= 5.0;
+            }
+        }
+    }
+
+    // GPU Euler integration
+    let t0 = std::time::Instant::now();
+    let p_final = follow_flows_gpu(&dp_masked, &inds, niter, device)?;
+    let euler_ms = t0.elapsed().as_millis();
+
+    // Convert final positions to integer pixel coordinates
+    let n = inds.len();
+    let mut p_int_y = Vec::with_capacity(n);
+    let mut p_int_x = Vec::with_capacity(n);
+    for i in 0..n {
+        let py = p_final[[i, 0]].round() as i64;
+        let px = p_final[[i, 1]].round() as i64;
+        p_int_y.push(py.clamp(0, h as i64 - 1) as usize);
+        p_int_x.push(px.clamp(0, w as i64 - 1) as usize);
+    }
+
+    // Histogram-based mask generation (fast, stays on CPU)
+    let mut mask = get_masks(&p_int_y, &p_int_x, &inds, (h, w), max_size_fraction);
+
+    // Flow-error QC
+    let t0 = std::time::Instant::now();
+    if flow_threshold > 0.0 && mask_max(&mask) > 0 {
+        mask = remove_bad_flow_masks(&mask, dp, flow_threshold);
+    }
+    let flow_qc_ms = t0.elapsed().as_millis();
+
+    if min_size > 0 {
+        mask = remove_small_masks(&mask, min_size as usize);
+    }
+
+    log::debug!("compute_masks_gpu: euler={}ms flow_qc={}ms fg_pixels={}", euler_ms, flow_qc_ms, inds.len());
+
+    Ok(mask)
+}
+
+/// GPU-accelerated Euler integration of the flow field.
+///
+/// Uploads the flow field and starting positions to GPU, then iterates
+/// with all N points updated in parallel per step.
+fn follow_flows_gpu(
+    dp: &Array3<f32>,
+    inds: &[(usize, usize)],
+    niter: usize,
+    device: &candle_core::Device,
+) -> Result<Array2<f32>> {
+    let n = inds.len();
+    if n == 0 {
+        return Ok(Array2::<f32>::zeros((0, 2)));
+    }
+
+    let h = dp.shape()[1];
+    let w = dp.shape()[2];
+
+    // Upload flow field to GPU as (2, H*W) for flat indexing
+    let dp_flat: Vec<f32> = dp.as_slice().unwrap_or(&dp.iter().copied().collect::<Vec<_>>()).to_vec();
+    let dp_tensor = Tensor::from_vec(dp_flat, (2, h, w), device)
+        .map_err(|e| CellposeError::Compute(format!("GPU tensor: {}", e)))?;
+    // Reshape to (2, H*W) for gather
+    let dp_flat_tensor = dp_tensor.reshape((2, h * w))
+        .map_err(|e| CellposeError::Compute(format!("reshape: {}", e)))?;
+
+    // Initial positions on GPU
+    let pos_y_vec: Vec<f32> = inds.iter().map(|&(y, _)| y as f32).collect();
+    let pos_x_vec: Vec<f32> = inds.iter().map(|&(_, x)| x as f32).collect();
+    let mut pos_y = Tensor::from_vec(pos_y_vec, (n,), device)
+        .map_err(|e| CellposeError::Compute(format!("pos_y: {}", e)))?;
+    let mut pos_x = Tensor::from_vec(pos_x_vec, (n,), device)
+        .map_err(|e| CellposeError::Compute(format!("pos_x: {}", e)))?;
+
+    let h_max_f = (h as f32) - 1.0;
+    let w_max_f = (w as f32) - 1.0;
+
+    // Constants on GPU (all F32 to match positions)
+    let zeros = Tensor::zeros((n,), DType::F32, device)
+        .map_err(|e| CellposeError::Compute(format!("zeros: {}", e)))?;
+    let h_max = Tensor::full(h_max_f, (n,), device)
+        .map_err(|e| CellposeError::Compute(format!("h_max: {}", e)))?;
+    let w_max = Tensor::full(w_max_f, (n,), device)
+        .map_err(|e| CellposeError::Compute(format!("w_max: {}", e)))?;
+    let ones_n = Tensor::ones((n,), DType::F32, device)
+        .map_err(|e| CellposeError::Compute(format!("ones: {}", e)))?;
+
+    for _t in 0..niter {
+        // Floor positions
+        let y0 = pos_y.floor()
+            .map_err(|e| CellposeError::Compute(format!("floor: {}", e)))?;
+        let x0 = pos_x.floor()
+            .map_err(|e| CellposeError::Compute(format!("floor: {}", e)))?;
+
+        // Fractional parts
+        let fy = (&pos_y - &y0)
+            .map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?;
+        let fx = (&pos_x - &x0)
+            .map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?;
+
+        // Clamp corner indices
+        let y0c = y0.clamp(&zeros, &h_max)
+            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
+            .to_dtype(DType::U32)
+            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+        let x0c = x0.clamp(&zeros, &w_max)
+            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
+            .to_dtype(DType::U32)
+            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+        let y1c = (&y0 + 1.0f64)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .clamp(&zeros, &h_max)
+            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
+            .to_dtype(DType::U32)
+            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+        let x1c = (&x0 + 1.0f64)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .clamp(&zeros, &w_max)
+            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
+            .to_dtype(DType::U32)
+            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+
+        // Linear indices for the 4 corners: idx = y * W + x
+        // Work in f32, then convert to u32 for index_select
+        let y0f = y0c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
+        let x0f = x0c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
+        let y1f = y1c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
+        let x1f = x1c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
+
+        let w_scalar = w as f64;
+        let idx00 = (y0f.affine(w_scalar, 0.0).map_err(|e| CellposeError::Compute(format!("affine: {}", e)))? + &x0f)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .to_dtype(DType::U32).map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+        let idx01 = (y0f.affine(w_scalar, 0.0).map_err(|e| CellposeError::Compute(format!("affine: {}", e)))? + &x1f)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .to_dtype(DType::U32).map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+        let idx10 = (y1f.affine(w_scalar, 0.0).map_err(|e| CellposeError::Compute(format!("affine: {}", e)))? + &x0f)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .to_dtype(DType::U32).map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+        let idx11 = (y1f.affine(w_scalar, 0.0).map_err(|e| CellposeError::Compute(format!("affine: {}", e)))? + &x1f)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .to_dtype(DType::U32).map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
+
+        // Bilinear weights
+        let w00 = ((&ones_n - &fy).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))? * (&ones_n - &fx).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?)
+            .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
+        let w01 = ((&ones_n - &fy).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))? * &fx)
+            .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
+        let w10 = (&fy * (&ones_n - &fx).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?)
+            .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
+        let w11 = (&fy * &fx)
+            .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
+
+        // Gather values for both channels and interpolate
+        // Process dY (channel 0) and dX (channel 1)
+        let dp_y = dp_flat_tensor.get(0)
+            .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
+        let dp_x = dp_flat_tensor.get(1)
+            .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
+
+        let dy = {
+            let v00 = dp_y.index_select(&idx00, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            let v01 = dp_y.index_select(&idx01, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            let v10 = dp_y.index_select(&idx10, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            let v11 = dp_y.index_select(&idx11, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            ((&v00 * &w00).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
+                + (&v01 * &w01).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
+                + (&v10 * &w10).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
+                + (&v11 * &w11).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+        };
+
+        let dx = {
+            let v00 = dp_x.index_select(&idx00, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            let v01 = dp_x.index_select(&idx01, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            let v10 = dp_x.index_select(&idx10, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            let v11 = dp_x.index_select(&idx11, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
+            ((&v00 * &w00).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
+                + (&v01 * &w01).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
+                + (&v10 * &w10).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
+                + (&v11 * &w11).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+        };
+
+        // Update positions and clamp
+        pos_y = (&pos_y + &dy)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .clamp(&zeros, &h_max)
+            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?;
+        pos_x = (&pos_x + &dx)
+            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
+            .clamp(&zeros, &w_max)
+            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?;
+    }
+
+    // Copy results back to CPU
+    let final_y: Vec<f32> = pos_y.to_vec1()
+        .map_err(|e| CellposeError::Compute(format!("to_vec1: {}", e)))?;
+    let final_x: Vec<f32> = pos_x.to_vec1()
+        .map_err(|e| CellposeError::Compute(format!("to_vec1: {}", e)))?;
+
+    let mut result = Array2::<f32>::zeros((n, 2));
+    for i in 0..n {
+        result[[i, 0]] = final_y[i];
+        result[[i, 1]] = final_x[i];
+    }
+    Ok(result)
 }
 
 /// Euler integration of the flow field using bilinear interpolation.
@@ -226,6 +490,26 @@ pub fn masks_to_flows(masks: &Array2<i32>) -> Result<Array3<f32>> {
         coord_to_idx.insert((pix_y[i], pix_x[i]), i);
     }
 
+    // Precompute neighbor indices as direct usize indices (no HashMap during diffusion)
+    // For each pixel, store up to 9 neighbor indices. Use usize::MAX as sentinel for invalid.
+    const INVALID: usize = usize::MAX;
+    let mut nb_indices: Vec<[usize; 9]> = Vec::with_capacity(n_pix);
+    let mut nb_counts: Vec<u32> = Vec::with_capacity(n_pix);
+    for i in 0..n_pix {
+        let mut indices = [INVALID; 9];
+        let mut count = 0u32;
+        for k in 0..9 {
+            if is_neighbor[i][k] {
+                if let Some(&idx) = coord_to_idx.get(&neighbors_yx[i][k]) {
+                    indices[k] = idx;
+                    count += 1;
+                }
+            }
+        }
+        nb_indices.push(indices);
+        nb_counts.push(count);
+    }
+
     // Diffusion: iterate heat from centers
     let mut t = vec![0.0f64; n_pix];
 
@@ -239,62 +523,47 @@ pub fn masks_to_flows(masks: &Array2<i32>) -> Result<Array3<f32>> {
         }
     }
 
+    // Drop the HashMap — no longer needed in the hot loop
+    drop(coord_to_idx);
+
+    use rayon::prelude::*;
+
     for _iter in 0..n_iter {
         // Add 1 at center pixels
         for &mi in &med_indices {
             t[mi] += 1.0;
         }
-        // Average over valid neighbors
+        // Average over valid neighbors (parallelized with rayon)
         let t_old = t.clone();
-        for i in 0..n_pix {
-            let mut sum = 0.0;
-            let mut count = 0;
-            for k in 0..9 {
-                if is_neighbor[i][k] {
-                    let nb = neighbors_yx[i][k];
-                    if let Some(&idx) = coord_to_idx.get(&nb) {
+        t.par_iter_mut().enumerate().for_each(|(i, ti)| {
+            let nbs = &nb_indices[i];
+            let count = nb_counts[i];
+            if count > 0 {
+                let mut sum = 0.0;
+                for k in 0..9 {
+                    let idx = nbs[k];
+                    if idx != INVALID {
                         sum += t_old[idx];
-                        count += 1;
                     }
                 }
+                *ti = sum / count as f64;
             }
-            if count > 0 {
-                t[i] = sum / count as f64;
-            }
-        }
+        });
     }
 
-    // Compute gradients using the 4-connected neighbors (indices 1..4 in offsets)
+    // Compute gradients (parallelized)
     // offsets[1] = (-1, 0) → up,  offsets[2] = (1, 0) → down
     // offsets[3] = (0, -1) → left, offsets[4] = (0, 1) → right
-    // dy = t[down] - t[up], dx = t[right] - t[left]
     let mut mu = Array3::<f64>::zeros((2, ly, lx));
     for i in 0..n_pix {
         let y = pix_y[i];
         let x = pix_x[i];
+        let nbs = &nb_indices[i];
 
-        // down - up
-        let t_down = if is_neighbor[i][2] {
-            coord_to_idx.get(&neighbors_yx[i][2]).map(|&j| t[j]).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let t_up = if is_neighbor[i][1] {
-            coord_to_idx.get(&neighbors_yx[i][1]).map(|&j| t[j]).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        // right - left
-        let t_right = if is_neighbor[i][4] {
-            coord_to_idx.get(&neighbors_yx[i][4]).map(|&j| t[j]).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let t_left = if is_neighbor[i][3] {
-            coord_to_idx.get(&neighbors_yx[i][3]).map(|&j| t[j]).unwrap_or(0.0)
-        } else {
-            0.0
-        };
+        let t_down = if nbs[2] != INVALID { t[nbs[2]] } else { 0.0 };
+        let t_up   = if nbs[1] != INVALID { t[nbs[1]] } else { 0.0 };
+        let t_right= if nbs[4] != INVALID { t[nbs[4]] } else { 0.0 };
+        let t_left = if nbs[3] != INVALID { t[nbs[3]] } else { 0.0 };
 
         mu[[0, y, x]] = t_down - t_up;
         mu[[1, y, x]] = t_right - t_left;

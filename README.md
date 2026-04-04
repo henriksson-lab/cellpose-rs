@@ -262,7 +262,7 @@ Inference time includes tiling, normalization, network forward pass, flow dynami
 
 - [x] Phase 1: Image I/O, transforms, normalization, tiling
 - [x] Phase 2: Neural network inference (ViT-SAM in candle), flow dynamics, mask computation
-- [ ] Phase 3: Full CLI with all output formats
+- [x] Phase 3: Full CLI (PNG/TIFF/flows/outlines/TXT output, progress bar, GPU support)
 - [ ] Phase 4: Training pipeline
 - [ ] Phase 5: Image restoration (denoise/deblur), BioImageIO export, evaluation metrics
 

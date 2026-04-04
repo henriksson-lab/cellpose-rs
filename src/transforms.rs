@@ -633,6 +633,162 @@ pub fn resize_image_2d(img: &Array2<f32>, new_h: usize, new_w: usize) -> Array2<
     out
 }
 
+// ─── Training augmentation ──────────────────────────────────────────────────
+
+/// Random rotate, scale, flip, and crop for training augmentation.
+///
+/// Applies random affine transformations to an image and its corresponding
+/// label/flow targets, matching Python cellpose's `random_rotate_and_resize()`.
+///
+/// # Arguments
+/// * `img` - Input image, shape [nchan, H, W]
+/// * `labels` - Flow labels, shape [nlabels, H, W] (e.g. [cellprob, flowY, flowX])
+/// * `crop_size` - Output crop size (square)
+/// * `scale_range` - Random scale range (0.5 → scale in [0.75, 1.25])
+/// * `rescale` - Pre-rescale factor (diameter-based)
+///
+/// # Returns
+/// (augmented_img [nchan, crop_size, crop_size], augmented_labels [nlabels, crop_size, crop_size])
+pub fn random_rotate_and_resize(
+    img: &Array3<f32>,
+    labels: &Array3<f32>,
+    crop_size: usize,
+    scale_range: f64,
+    rescale: f32,
+) -> (Array3<f32>, Array3<f32>) {
+    use rand::Rng;
+    let mut rng = rand::rng();
+
+    let (nchan, h, w) = img.dim();
+    let (nlabels, _, _) = labels.dim();
+
+    // Random flip (50% horizontal)
+    let do_flip = rng.random_bool(0.5);
+
+    // Random rotation angle
+    let theta: f64 = rng.random::<f64>() * 2.0 * std::f64::consts::PI;
+
+    // Random scale
+    let scale = if scale_range > 0.0 {
+        let s = (1.0 - scale_range / 2.0) + scale_range * rng.random::<f64>();
+        s * rescale as f64
+    } else {
+        rescale as f64
+    };
+
+    // Effective source size that maps to crop_size
+    let src_size = crop_size as f64 / scale;
+
+    // Random crop center offset
+    let cx = w as f64 / 2.0 + (rng.random::<f64>() - 0.5) * (w as f64 - src_size).max(0.0);
+    let cy = h as f64 / 2.0 + (rng.random::<f64>() - 0.5) * (h as f64 - src_size).max(0.0);
+
+    // Build inverse affine: for each output pixel, find the source pixel
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    let out_cx = crop_size as f64 / 2.0;
+    let out_cy = crop_size as f64 / 2.0;
+
+    // Augment image (bilinear interpolation)
+    let mut out_img = Array3::<f32>::zeros((nchan, crop_size, crop_size));
+    for oy in 0..crop_size {
+        for ox in 0..crop_size {
+            let mut dx = (ox as f64 - out_cx) / scale;
+            let dy = (oy as f64 - out_cy) / scale;
+
+            if do_flip {
+                dx = -dx;
+            }
+
+            // Rotate
+            let sx = cx + dx * cos_t - dy * sin_t;
+            let sy = cy + dx * sin_t + dy * cos_t;
+
+            // Bilinear sample from source
+            if sx >= 0.0 && sx < (w - 1) as f64 && sy >= 0.0 && sy < (h - 1) as f64 {
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let x1 = x0 + 1;
+                let y1 = y0 + 1;
+                let fx = sx - x0 as f64;
+                let fy = sy - y0 as f64;
+
+                for c in 0..nchan {
+                    let v = (1.0 - fy) * (1.0 - fx) * img[[c, y0, x0]] as f64
+                        + (1.0 - fy) * fx * img[[c, y0, x1]] as f64
+                        + fy * (1.0 - fx) * img[[c, y1, x0]] as f64
+                        + fy * fx * img[[c, y1, x1]] as f64;
+                    out_img[[c, oy, ox]] = v as f32;
+                }
+            }
+        }
+    }
+
+    // Augment labels
+    let mut out_lbl = Array3::<f32>::zeros((nlabels, crop_size, crop_size));
+    for oy in 0..crop_size {
+        for ox in 0..crop_size {
+            let mut dx = (ox as f64 - out_cx) / scale;
+            let dy = (oy as f64 - out_cy) / scale;
+
+            if do_flip {
+                dx = -dx;
+            }
+
+            let sx = cx + dx * cos_t - dy * sin_t;
+            let sy = cy + dx * sin_t + dy * cos_t;
+
+            if sx >= 0.0 && sx < (w - 1) as f64 && sy >= 0.0 && sy < (h - 1) as f64 {
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let x1 = x0 + 1;
+                let y1 = y0 + 1;
+                let fx = sx - x0 as f64;
+                let fy = sy - y0 as f64;
+
+                // Channel 0 (cellprob): nearest-neighbor (binary mask)
+                let nn_x = sx.round() as usize;
+                let nn_y = sy.round() as usize;
+                out_lbl[[0, oy, ox]] = labels[[0, nn_y.min(h - 1), nn_x.min(w - 1)]];
+
+                // Flow channels (1+): bilinear interpolation
+                for c in 1..nlabels {
+                    let v = (1.0 - fy) * (1.0 - fx) * labels[[c, y0, x0]] as f64
+                        + (1.0 - fy) * fx * labels[[c, y0, x1]] as f64
+                        + fy * (1.0 - fx) * labels[[c, y1, x0]] as f64
+                        + fy * fx * labels[[c, y1, x1]] as f64;
+                    out_lbl[[c, oy, ox]] = v as f32;
+                }
+            }
+        }
+    }
+
+    // Rotate flow vectors by -theta to compensate for the rotation
+    if nlabels >= 3 {
+        let cos_neg = (-theta).cos() as f32;
+        let sin_neg = (-theta).sin() as f32;
+        for oy in 0..crop_size {
+            for ox in 0..crop_size {
+                let fy = out_lbl[[1, oy, ox]]; // flowY
+                let fx = out_lbl[[2, oy, ox]]; // flowX
+
+                let new_fy = fy * cos_neg - fx * sin_neg;
+                let mut new_fx = fy * sin_neg + fx * cos_neg;
+
+                // Negate flowX if flipped
+                if do_flip {
+                    new_fx = -new_fx;
+                }
+
+                out_lbl[[1, oy, ox]] = new_fy;
+                out_lbl[[2, oy, ox]] = new_fx;
+            }
+        }
+    }
+
+    (out_img, out_lbl)
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 fn linspace_int(start: usize, end: usize, n: usize) -> Vec<usize> {
