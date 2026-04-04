@@ -258,6 +258,13 @@ fn follow_flows_gpu(
     let ones_n = Tensor::ones((n,), DType::F32, device)
         .map_err(|e| CellposeError::Compute(format!("ones: {}", e)))?;
 
+    // Extract flow channels once (outside loop)
+    let dp_y = dp_flat_tensor.get(0)
+        .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
+    let dp_x = dp_flat_tensor.get(1)
+        .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
+    let w_scalar = w as f64;
+
     for _t in 0..niter {
         // Floor positions
         let y0 = pos_y.floor()
@@ -294,13 +301,11 @@ fn follow_flows_gpu(
             .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
 
         // Linear indices for the 4 corners: idx = y * W + x
-        // Work in f32, then convert to u32 for index_select
         let y0f = y0c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
         let x0f = x0c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
         let y1f = y1c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
         let x1f = x1c.to_dtype(DType::F32).map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
 
-        let w_scalar = w as f64;
         let idx00 = (y0f.affine(w_scalar, 0.0).map_err(|e| CellposeError::Compute(format!("affine: {}", e)))? + &x0f)
             .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
             .to_dtype(DType::U32).map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
@@ -323,13 +328,6 @@ fn follow_flows_gpu(
             .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
         let w11 = (&fy * &fx)
             .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
-
-        // Gather values for both channels and interpolate
-        // Process dY (channel 0) and dX (channel 1)
-        let dp_y = dp_flat_tensor.get(0)
-            .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
-        let dp_x = dp_flat_tensor.get(1)
-            .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
 
         let dy = {
             let v00 = dp_y.index_select(&idx00, 0).map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
@@ -511,7 +509,7 @@ pub fn masks_to_flows(masks: &Array2<i32>) -> Result<Array3<f32>> {
     }
 
     // Diffusion: iterate heat from centers
-    let mut t = vec![0.0f64; n_pix];
+    let t = vec![0.0f64; n_pix];
 
     // Centers in padded coords
     let mut med_indices: Vec<usize> = Vec::with_capacity(n_masks as usize);
@@ -528,14 +526,18 @@ pub fn masks_to_flows(masks: &Array2<i32>) -> Result<Array3<f32>> {
 
     use rayon::prelude::*;
 
+    // Double-buffer: avoid cloning t every iteration
+    let mut t_src = t;
+    let mut t_dst = vec![0.0f64; n_pix];
+
     for _iter in 0..n_iter {
-        // Add 1 at center pixels
+        // Add 1 at center pixels (into source buffer)
         for &mi in &med_indices {
-            t[mi] += 1.0;
+            t_src[mi] += 1.0;
         }
         // Average over valid neighbors (parallelized with rayon)
-        let t_old = t.clone();
-        t.par_iter_mut().enumerate().for_each(|(i, ti)| {
+        // Read from t_src, write to t_dst
+        t_dst.par_iter_mut().enumerate().for_each(|(i, ti)| {
             let nbs = &nb_indices[i];
             let count = nb_counts[i];
             if count > 0 {
@@ -543,13 +545,18 @@ pub fn masks_to_flows(masks: &Array2<i32>) -> Result<Array3<f32>> {
                 for k in 0..9 {
                     let idx = nbs[k];
                     if idx != INVALID {
-                        sum += t_old[idx];
+                        sum += t_src[idx];
                     }
                 }
                 *ti = sum / count as f64;
+            } else {
+                *ti = t_src[i];
             }
         });
+        std::mem::swap(&mut t_src, &mut t_dst);
     }
+    // After loop, t_src holds the final result
+    let t = t_src;
 
     // Compute gradients (parallelized)
     // offsets[1] = (-1, 0) → up,  offsets[2] = (1, 0) → down

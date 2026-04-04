@@ -35,6 +35,8 @@ pub struct CellposeModel {
     device: core::Device,
     /// Default cell diameter for rescaling.
     pub diam_mean: f32,
+    /// Whether the model uses fp16 inference.
+    use_fp16: bool,
 }
 
 impl CellposeModel {
@@ -49,10 +51,21 @@ impl CellposeModel {
         device: core::Device,
         config: Option<TransformerConfig>,
     ) -> Result<Self> {
+        Self::new_with_dtype(model_path, device, config, false)
+    }
+
+    /// Create a new CellposeModel with optional fp16 inference.
+    pub fn new_with_dtype(
+        model_path: &Path,
+        device: core::Device,
+        config: Option<TransformerConfig>,
+        use_fp16: bool,
+    ) -> Result<Self> {
         let config = config.unwrap_or_default();
         let candle_device = device.to_candle();
 
-        let net = crate::network::load_model(model_path, &config, &candle_device)
+        let dtype = if use_fp16 { candle_core::DType::F16 } else { candle_core::DType::F32 };
+        let net = crate::network::load_model_with_dtype(model_path, &config, &candle_device, dtype)
             .map_err(|e| CellposeError::Model(format!("Failed to load model: {}", e)))?;
 
         let diam_mean = net.diam_mean;
@@ -61,6 +74,7 @@ impl CellposeModel {
             net,
             device,
             diam_mean,
+            use_fp16,
         })
     }
 
@@ -71,6 +85,7 @@ impl CellposeModel {
             net,
             device,
             diam_mean,
+            use_fp16: false,
         }
     }
 
@@ -234,6 +249,31 @@ impl CellposeModel {
             return Ok(Vec::new());
         }
 
+        // Check if images need internal tiling (larger than model bsize).
+        // If so, fall back to per-image eval() since the network's position
+        // embeddings are sized for bsize×bsize.
+        let first_shape = imgs[0].shape();
+        let (first_h, first_w) = if first_shape.len() == 3 {
+            (first_shape[0], first_shape[1])
+        } else {
+            (first_shape[0], first_shape[1])
+        };
+        let rescale = if let Some(diameter) = params.diameter {
+            self.diam_mean / diameter
+        } else {
+            1.0
+        };
+        let scaled_h = ((first_h as f32) * rescale).round() as usize;
+        let scaled_w = ((first_w as f32) * rescale).round() as usize;
+        if scaled_h > params.bsize || scaled_w > params.bsize {
+            // Images need internal tiling — use per-image eval
+            let mut results = Vec::with_capacity(imgs.len());
+            for img in imgs {
+                results.push(self.eval(img, params)?);
+            }
+            return Ok(results);
+        }
+
         // Convert all images to (H, W, 3) and check they're the same size
         let mut converted: Vec<_> = Vec::with_capacity(imgs.len());
         for img in imgs {
@@ -297,16 +337,28 @@ impl CellposeModel {
         // Single batched forward pass through the network
         let device = self.net.device();
         let vec: Vec<f32> = batch_nchw.iter().cloned().collect();
-        let batch_tensor = candle_core::Tensor::from_vec(
+        let mut batch_tensor = candle_core::Tensor::from_vec(
             vec, (batch_size, 3, ly_s, lx_s), device,
         ).map_err(|e| CellposeError::Model(e.to_string()))?;
+
+        // Cast to fp16 if model uses it
+        if self.use_fp16 {
+            batch_tensor = batch_tensor.to_dtype(candle_core::DType::F16)
+                .map_err(|e| CellposeError::Model(e.to_string()))?;
+        }
 
         let (pred, _style) = self.net.forward(&batch_tensor)
             .map_err(|e| CellposeError::Inference(e.to_string()))?;
 
-        // Copy predictions back to CPU
+        // Cast back to f32 and copy predictions to CPU
+        let pred_f32 = if self.use_fp16 {
+            pred.to_dtype(candle_core::DType::F32)
+                .map_err(|e| CellposeError::Model(e.to_string()))?
+        } else {
+            pred
+        };
         let nout = self.net.config.nout;
-        let pred_data: Vec<f32> = pred.flatten_all()
+        let pred_data: Vec<f32> = pred_f32.flatten_all()
             .map_err(|e| CellposeError::Model(e.to_string()))?
             .to_vec1()
             .map_err(|e| CellposeError::Model(e.to_string()))?;

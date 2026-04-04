@@ -201,6 +201,11 @@ impl Transformer {
     pub fn device(&self) -> &Device {
         self.w2.device()
     }
+
+    /// Get the dtype of the model weights.
+    pub fn w2_dtype(&self) -> DType {
+        self.w2.dtype()
+    }
 }
 
 /// Load a Cellpose-SAM model from a .pth or .safetensors file.
@@ -211,12 +216,26 @@ pub fn load_model(
     config: &TransformerConfig,
     device: &Device,
 ) -> Result<Transformer> {
+    load_model_with_dtype(path, config, device, DType::F32)
+}
+
+/// Load a Cellpose-SAM model with a specific dtype (F32 or F16).
+///
+/// When using F16, weights are loaded in F32 then cast to F16 to avoid
+/// precision issues during loading.
+pub fn load_model_with_dtype(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+    device: &Device,
+    dtype: DType,
+) -> Result<Transformer> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
 
+    // Load weights in their native precision first
     let vb = match ext.as_str() {
         "pth" | "pt" => {
             VarBuilder::from_pth(path, DType::F32, device)?
@@ -225,6 +244,14 @@ pub fn load_model(
             VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)?
         },
     };
+
+    // If fp16 requested, cast the VarBuilder
+    let vb = if dtype == DType::F16 {
+        vb.to_dtype(DType::F16)
+    } else {
+        vb
+    };
+
     Transformer::new(config, vb)
 }
 

@@ -159,6 +159,9 @@ pub fn run_net_with_progress(
             let batch_end = (batch_start + batch_size).min(ntiles);
             let batch_n = batch_end - batch_start;
 
+            // Detect model dtype from network weights
+            let model_dtype = net.w2_dtype();
+
             // Convert batch to candle tensor, padding to bsize if needed
             let (batch_tensor, net_h, net_w) = if needs_pad {
                 let mut padded = ndarray::Array4::<f32>::zeros((batch_n, nchan, pad_h, pad_w));
@@ -169,7 +172,7 @@ pub fn run_net_with_progress(
                 let vec: Vec<f32> = padded.iter().cloned().collect();
                 let t = Tensor::from_vec(vec, (batch_n, nchan, pad_h, pad_w), device)
                     .map_err(|e| CellposeError::Model(e.to_string()))?
-                    .to_dtype(DType::F32)
+                    .to_dtype(model_dtype)
                     .map_err(|e| CellposeError::Model(e.to_string()))?;
                 (t, pad_h, pad_w)
             } else {
@@ -179,7 +182,7 @@ pub fn run_net_with_progress(
                 let vec: Vec<f32> = batch_data.iter().cloned().collect();
                 let t = Tensor::from_vec(vec, (batch_n, nchan, tile_h, tile_w), device)
                     .map_err(|e| CellposeError::Model(e.to_string()))?
-                    .to_dtype(DType::F32)
+                    .to_dtype(model_dtype)
                     .map_err(|e| CellposeError::Model(e.to_string()))?;
                 (t, tile_h, tile_w)
             };
@@ -188,8 +191,13 @@ pub fn run_net_with_progress(
             let (pred, style) = net.forward(&batch_tensor)
                 .map_err(|e| CellposeError::Inference(e.to_string()))?;
 
-            // Crop output back to tile size if padded, then copy to tile_outputs
-            let pred_data: Vec<f32> = pred.flatten_all()
+            // Cast back to f32 if model uses fp16, then copy to tile_outputs
+            let pred_f32 = if model_dtype != DType::F32 {
+                pred.to_dtype(DType::F32).map_err(|e| CellposeError::Model(e.to_string()))?
+            } else {
+                pred
+            };
+            let pred_data: Vec<f32> = pred_f32.flatten_all()
                 .map_err(|e| CellposeError::Model(e.to_string()))?
                 .to_vec1()
                 .map_err(|e| CellposeError::Model(e.to_string()))?;
