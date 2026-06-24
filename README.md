@@ -1,8 +1,8 @@
 # cellpose-rs
 
-Rust port of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
+Rust translation of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
 
-This project reimplements the Cellpose segmentation pipeline in Rust, using [candle](https://github.com/huggingface/candle) as the neural network backend. It is designed for use as both a library and a command-line tool.
+* 2026-06-25: Proper audit is ongoing
 
 
 ## This is an LLM-mediated faithful (hopefully) translation, not the original code!

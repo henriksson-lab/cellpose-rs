@@ -21,6 +21,7 @@ tiff = "0.9"
 
 # Image processing
 imageproc = "0.25"
+rustfft = "6.4"
 
 # Error handling
 thiserror = "2"
@@ -38,6 +39,7 @@ serde_json = "1"
 # File handling
 glob = "0.3"
 natord = "1.0"
+zip = { version = "1.1", default-features = false, features = ["deflate"] }
 
 # Neural network (candle)
 candle-core = "0.8"

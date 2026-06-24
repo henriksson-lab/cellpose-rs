@@ -2,7 +2,7 @@
 //!
 //! Benchmarks the same operations as bench_python.py for comparison.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use ndarray::{Array2, Array3};
 
 /// Generate a synthetic labeled mask image with `n_cells` circular cells.
@@ -110,9 +110,7 @@ fn bench_dynamics(c: &mut Criterion) {
             BenchmarkId::new("follow_flows", format!("{}x{}_{}cells", h, w, n_cells)),
             &(&dp, &inds),
             |b, &(dp, inds)| {
-                b.iter(|| {
-                    cellpose::dynamics::follow_flows(black_box(dp), black_box(inds), 200)
-                })
+                b.iter(|| cellpose::dynamics::follow_flows(black_box(dp), black_box(inds), 200))
             },
         );
 
@@ -125,7 +123,11 @@ fn bench_dynamics(c: &mut Criterion) {
                     cellpose::dynamics::compute_masks(
                         black_box(dp),
                         black_box(cellprob),
-                        200, 0.0, 0.4, 15, 0.4,
+                        200,
+                        0.0,
+                        0.4,
+                        15,
+                        0.4,
                     )
                 })
             },
@@ -135,11 +137,7 @@ fn bench_dynamics(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("masks_to_flows", format!("{}x{}_{}cells", h, w, n_cells)),
             &masks,
-            |b, masks| {
-                b.iter(|| {
-                    cellpose::dynamics::masks_to_flows(black_box(masks))
-                })
-            },
+            |b, masks| b.iter(|| cellpose::dynamics::masks_to_flows(black_box(masks))),
         );
     }
 
@@ -154,23 +152,20 @@ fn bench_utils(c: &mut Criterion) {
         let masks = make_synthetic_masks(h, w, n_cells);
 
         group.bench_with_input(
-            BenchmarkId::new("fill_holes_remove_small", format!("{}x{}_{}cells", h, w, n_cells)),
+            BenchmarkId::new(
+                "fill_holes_remove_small",
+                format!("{}x{}_{}cells", h, w, n_cells),
+            ),
             &masks,
             |b, masks| {
-                b.iter(|| {
-                    cellpose::utils::fill_holes_and_remove_small_masks(black_box(masks), 15)
-                })
+                b.iter(|| cellpose::utils::fill_holes_and_remove_small_masks(black_box(masks), 15))
             },
         );
 
         group.bench_with_input(
             BenchmarkId::new("diameters", format!("{}x{}_{}cells", h, w, n_cells)),
             &masks,
-            |b, masks| {
-                b.iter(|| {
-                    cellpose::utils::diameters(black_box(masks))
-                })
-            },
+            |b, masks| b.iter(|| cellpose::utils::diameters(black_box(masks))),
         );
     }
 
@@ -190,11 +185,7 @@ fn bench_transforms(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("make_tiles", format!("{}x{}", h, w)),
             &img,
-            |b, img| {
-                b.iter(|| {
-                    cellpose::transforms::make_tiles(black_box(img), 224, false, 0.1)
-                })
-            },
+            |b, img| b.iter(|| cellpose::transforms::make_tiles(black_box(img), 224, false, 0.1)),
         );
 
         let img_dyn = img.clone().into_dyn();
@@ -203,23 +194,16 @@ fn bench_transforms(c: &mut Criterion) {
             BenchmarkId::new("normalize_img", format!("{}x{}", h, w)),
             &(&img_dyn, &params),
             |b, &(img, params)| {
-                b.iter(|| {
-                    cellpose::transforms::normalize_img(black_box(img), black_box(params))
-                })
+                b.iter(|| cellpose::transforms::normalize_img(black_box(img), black_box(params)))
             },
         );
 
-        let img_2d = ndarray::Array2::<f32>::from_shape_fn((h, w), |(y, x)| {
-            ((y * 31 + x * 7) % 256) as f32
-        });
+        let img_2d =
+            ndarray::Array2::<f32>::from_shape_fn((h, w), |(y, x)| ((y * 31 + x * 7) % 256) as f32);
         group.bench_with_input(
             BenchmarkId::new("resize_image_2d", format!("{}x{}_to_half", h, w)),
             &img_2d,
-            |b, img| {
-                b.iter(|| {
-                    cellpose::transforms::resize_image_2d(black_box(img), h / 2, w / 2)
-                })
-            },
+            |b, img| b.iter(|| cellpose::transforms::resize_image_2d(black_box(img), h / 2, w / 2)),
         );
     }
 

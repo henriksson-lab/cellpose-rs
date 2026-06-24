@@ -3,6 +3,9 @@
 //! Port of cellpose/vit_sam.py — wraps SAM's image encoder from candle-transformers
 //! with a custom readout head for flow + cell probability prediction.
 
+use std::collections::HashMap;
+use std::io::Read;
+
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Module, VarBuilder};
 use candle_transformers::models::segment_anything::image_encoder::ImageEncoderViT;
@@ -78,6 +81,17 @@ pub struct Transformer {
     pub config: TransformerConfig,
 }
 
+/// Type alias for Python `CPnetBioImageIO`.
+///
+/// Python's `CPnetBioImageIO` subclasses `Transformer` for BioImage.IO export
+/// state-dict conventions. This Rust port does not implement that alternate
+/// loader; the executable network is the same `Transformer`.
+#[allow(non_camel_case_types)]
+pub type CPnetBioImageIO = Transformer;
+
+/// Rust-style spelling of Python `CPnetBioImageIO`.
+pub type CpnetBioImageIo = CPnetBioImageIO;
+
 impl Transformer {
     /// Create a new Cellpose-SAM transformer.
     ///
@@ -102,27 +116,21 @@ impl Transformer {
         let encoder = ImageEncoderViT::new(
             img_size,
             ps,
-            3,                // in_chans (RGB)
+            3, // in_chans (RGB)
             bb.embed_dim(),
             bb.depth(),
             bb.num_heads(),
-            256,              // out_chans (neck output)
-            true,             // qkv_bias
-            true,             // use_rel_pos
-            true,             // use_abs_pos
-            14,               // window_size (unused since all blocks are global)
+            256,  // out_chans (neck output)
+            true, // qkv_bias
+            true, // use_rel_pos
+            true, // use_abs_pos
+            14,   // window_size (unused since all blocks are global)
             &global_attn_indexes,
             vb.pp("encoder"),
         )?;
 
         // Readout head: Conv2d(256, nout * ps², kernel=1)
-        let out = candle_nn::conv2d(
-            256,
-            nout * ps * ps,
-            1,
-            Default::default(),
-            vb.pp("out"),
-        )?;
+        let out = candle_nn::conv2d(256, nout * ps * ps, 1, Default::default(), vb.pp("out"))?;
 
         // W2: identity matrix reshaped for transposed convolution
         // Shape: (nout*ps², nout, ps, ps) — non-trainable
@@ -130,18 +138,18 @@ impl Transformer {
             Ok(w) => w,
             Err(_) => {
                 // Build default W2 = eye(nout*ps²) reshaped
-                let eye = Tensor::eye(nout * ps * ps, DType::F32, vb.device())?;
+                let eye = Tensor::eye(nout * ps * ps, vb.dtype(), vb.device())?;
                 eye.reshape((nout * ps * ps, nout, ps, ps))?
             }
         };
 
         // Diameter parameters
         let diam_labels = match vb.get(1, "diam_labels") {
-            Ok(t) => t.to_vec1::<f32>()?[0],
+            Ok(t) => t.to_dtype(DType::F32)?.to_vec1::<f32>()?[0],
             Err(_) => 30.0,
         };
         let diam_mean = match vb.get(1, "diam_mean") {
-            Ok(t) => t.to_vec1::<f32>()?[0],
+            Ok(t) => t.to_dtype(DType::F32)?.to_vec1::<f32>()?[0],
             Err(_) => 30.0,
         };
 
@@ -178,11 +186,10 @@ impl Transformer {
 
             // Transpose convolution with W2: → (1, nout, H, W)
             let x1 = x1.conv_transpose2d(
-                &self.w2,
-                0,                  // padding
-                0,                  // output_padding
-                ps,                 // stride
-                1,                  // dilation
+                &self.w2, 0,  // padding
+                0,  // output_padding
+                ps, // stride
+                1,  // dilation
             )?;
 
             preds.push(x1);
@@ -216,12 +223,16 @@ pub fn load_model(
     config: &TransformerConfig,
     device: &Device,
 ) -> Result<Transformer> {
-    load_model_with_dtype(path, config, device, DType::F32)
+    load_model_with_dtype(path, config, device, default_inference_dtype(device))
 }
 
-/// Load a Cellpose-SAM model with a specific dtype (F32 or F16).
+/// Load a Cellpose-SAM model with a specific inference dtype (F32, BF16, or F16).
 ///
-/// When using F16, weights are loaded in F32 then cast to F16 to avoid
+/// Python loads checkpoints as F32 and then casts the module to bfloat16 by
+/// default. This mirrors that behavior by loading as F32 first, then casting
+/// the VarBuilder to the requested execution dtype.
+///
+/// When using a 16-bit dtype, weights are loaded in F32 then cast to avoid
 /// precision issues during loading.
 pub fn load_model_with_dtype(
     path: &std::path::Path,
@@ -229,30 +240,167 @@ pub fn load_model_with_dtype(
     device: &Device,
     dtype: DType,
 ) -> Result<Transformer> {
+    let dtype = if dtype == DType::BF16 && matches!(device, Device::Cpu) {
+        DType::F32
+    } else {
+        dtype
+    };
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
 
-    // Load weights in their native precision first
+    // Load weights in their native precision first. Cellpose's canonical
+    // CP-SAM file is a PyTorch checkpoint named "cpsam" with no extension.
     let vb = match ext.as_str() {
-        "pth" | "pt" => {
-            VarBuilder::from_pth(path, DType::F32, device)?
-        }
-        _ => unsafe {
-            VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)?
-        },
+        "" | "pth" | "pt" => var_builder_from_pth_contiguous(path, DType::F32, device, config)?,
+        _ => unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)? },
     };
 
-    // If fp16 requested, cast the VarBuilder
-    let vb = if dtype == DType::F16 {
-        vb.to_dtype(DType::F16)
+    let vb = normalize_cellpose_weight_names(vb)?;
+
+    let vb = if dtype != DType::F32 {
+        vb.to_dtype(dtype)
     } else {
         vb
     };
 
     Transformer::new(config, vb)
+}
+
+fn default_inference_dtype(device: &Device) -> DType {
+    // Python defaults CP-SAM to bfloat16. Candle's CPU matmul path does not
+    // support BF16 here, so CPU falls back to F32 while accelerators keep BF16.
+    if matches!(device, Device::Cpu) {
+        DType::F32
+    } else {
+        DType::BF16
+    }
+}
+
+fn normalize_cellpose_weight_names<'a>(vb: VarBuilder<'a>) -> Result<VarBuilder<'a>> {
+    match (vb.contains_tensor("W2"), vb.contains_tensor("module.W2")) {
+        (true, _) => Ok(vb),
+        (false, true) => Ok(vb.rename_f(|name| format!("module.{name}"))),
+        (false, false) => candle_core::bail!(
+            "This model does not appear to be a CP4 model. CP3 models are not compatible with CP4."
+        ),
+    }
+}
+
+fn var_builder_from_pth_contiguous(
+    path: &std::path::Path,
+    dtype: DType,
+    device: &Device,
+    config: &TransformerConfig,
+) -> Result<VarBuilder<'static>> {
+    let pth = candle_core::pickle::PthTensors::new(path, None)?;
+    let infos: Vec<_> = pth.tensor_infos().values().cloned().collect();
+    let mut tensors = HashMap::with_capacity(infos.len());
+
+    for info in infos {
+        let mut tensor = match pth.get(&info.name) {
+            Ok(Some(tensor)) => tensor,
+            Ok(None) => candle_core::bail!("missing tensor {}", info.name),
+            Err(err) if err.to_string().contains("non-contiguous tensors") => {
+                read_strided_f32_tensor(path, &info)?
+            }
+            Err(err) => return Err(err),
+        };
+        tensor = maybe_interpolate_rel_pos(&info.name, tensor, config)?;
+        tensors.insert(info.name, tensor);
+    }
+
+    Ok(VarBuilder::from_tensors(tensors, dtype, device))
+}
+
+fn maybe_interpolate_rel_pos(
+    name: &str,
+    tensor: Tensor,
+    config: &TransformerConfig,
+) -> Result<Tensor> {
+    if !(name.contains("rel_pos_h") || name.contains("rel_pos_w")) {
+        return Ok(tensor);
+    }
+    let dims = tensor.dims();
+    if dims.len() != 2 {
+        return Ok(tensor);
+    }
+    let target = 2 * (config.bsize / config.ps) - 1;
+    if dims[0] == target {
+        return Ok(tensor);
+    }
+
+    let src = tensor.to_vec2::<f32>()?;
+    let old = dims[0];
+    let width = dims[1];
+    let mut out = vec![0.0f32; target * width];
+    let scale = old as f32 / target as f32;
+
+    for y in 0..target {
+        let src_y = ((y as f32 + 0.5) * scale - 0.5).clamp(0.0, (old - 1) as f32);
+        let y0 = src_y.floor() as usize;
+        let y1 = (y0 + 1).min(old - 1);
+        let fy = src_y - y0 as f32;
+        for x in 0..width {
+            out[y * width + x] = src[y0][x] * (1.0 - fy) + src[y1][x] * fy;
+        }
+    }
+
+    Tensor::from_vec(out, (target, width), &Device::Cpu)
+}
+
+fn read_strided_f32_tensor(
+    path: &std::path::Path,
+    info: &candle_core::pickle::TensorInfo,
+) -> Result<Tensor> {
+    if info.dtype != DType::F32 {
+        candle_core::bail!(
+            "cannot copy non-contiguous tensor {} with unsupported dtype {:?}",
+            info.name,
+            info.dtype
+        );
+    }
+
+    let zip_reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut zip = zip::ZipArchive::new(zip_reader)?;
+    let mut reader = zip.by_name(&info.path)?;
+    let mut bytes = vec![0u8; info.storage_size * info.dtype.size_in_bytes()];
+    reader.read_exact(&mut bytes)?;
+
+    let storage: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+
+    let data: Vec<f32> = strided_offsets(&info.layout)
+        .into_iter()
+        .map(|idx| storage[idx])
+        .collect();
+
+    Tensor::from_vec(data, info.layout.dims(), &Device::Cpu)
+}
+
+fn strided_offsets(layout: &candle_core::Layout) -> Vec<usize> {
+    let dims = layout.dims();
+    let strides = layout.stride();
+    let elem_count: usize = dims.iter().product();
+    let mut offsets = Vec::with_capacity(elem_count);
+
+    for linear in 0..elem_count {
+        let mut rem = linear;
+        let mut offset = layout.start_offset();
+        for axis in (0..dims.len()).rev() {
+            let coord = rem % dims[axis];
+            rem /= dims[axis];
+            offset += coord * strides[axis];
+        }
+        offsets.push(offset);
+    }
+
+    offsets
 }
 
 /// Load a Cellpose-SAM model with mutable parameters for training.
@@ -277,24 +425,34 @@ pub fn load_model_for_training(
 
 /// Default model directory (~/.cellpose/models/).
 pub fn default_model_dir() -> std::path::PathBuf {
+    if let Ok(model_dir) = std::env::var("CELLPOSE_LOCAL_MODELS_PATH") {
+        if !model_dir.is_empty() {
+            return std::path::PathBuf::from(model_dir);
+        }
+    }
+
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".cellpose").join("models")
+    std::path::PathBuf::from(home)
+        .join(".cellpose")
+        .join("models")
 }
 
 /// Default path for the CP-SAM model.
 pub fn default_model_path() -> std::path::PathBuf {
-    default_model_dir().join("cpsam_global.safetensors")
+    default_model_dir().join("cpsam")
 }
 
-/// Google Drive file ID for the default CP-SAM model.
-const CPSAM_GDRIVE_ID: &str = "1zHGFYCqRCTwTPwgEUMNZu0EhQy2zaovg";
+/// Hugging Face URL for the default CP-SAM model.
+const CPSAM_MODEL_URL: &str = "https://huggingface.co/mouseland/cellpose-sam/resolve/main/cpsam";
 
-/// Download the pretrained CP-SAM model from Google Drive.
+/// Download the pretrained CP-SAM model.
 ///
-/// Saves to `~/.cellpose/models/cpsam.pth`. Returns the path.
-pub fn download_model(verbose: bool) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+/// Saves to `~/.cellpose/models/cpsam`. Returns the path.
+pub fn download_model(
+    verbose: bool,
+) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let dest = default_model_path();
 
     if dest.exists() {
@@ -316,18 +474,11 @@ pub fn download_model(verbose: bool) -> std::result::Result<std::path::PathBuf, 
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()?;
 
-    // Google Drive: for large files, use drive.usercontent.google.com with confirm=t
-    // to bypass the virus scan warning page.
-    let url = format!(
-        "https://drive.usercontent.google.com/download?id={}&export=download&confirm=t",
-        CPSAM_GDRIVE_ID
-    );
-
     if verbose {
-        eprintln!("URL: {}", url);
+        eprintln!("URL: {}", CPSAM_MODEL_URL);
     }
 
-    let mut response = client.get(&url).send()?;
+    let mut response = client.get(CPSAM_MODEL_URL).send()?;
 
     if !response.status().is_success() {
         return Err(format!("Download failed with status: {}", response.status()).into());
@@ -345,7 +496,8 @@ pub fn download_model(verbose: bool) -> std::result::Result<std::path::PathBuf, 
         // Likely got an error page instead of the model file
         std::fs::remove_file(&dest).ok();
         return Err("Download appears to have failed (file too small). \
-            Try downloading manually from Google Drive and placing at the model path.".into());
+            Try downloading manually from Hugging Face and placing it at the model path."
+            .into());
     }
 
     if verbose {
@@ -379,5 +531,49 @@ mod tests {
 
         assert_eq!(Backbone::VitH.embed_dim(), 1280);
         assert_eq!(Backbone::VitH.depth(), 32);
+    }
+
+    #[test]
+    fn test_cp4_weight_check_accepts_direct_w2() {
+        let device = Device::Cpu;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "W2".to_string(),
+            Tensor::zeros((1,), DType::F32, &device).unwrap(),
+        );
+
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let vb = normalize_cellpose_weight_names(vb).unwrap();
+
+        assert!(vb.contains_tensor("W2"));
+    }
+
+    #[test]
+    fn test_cp4_weight_check_accepts_module_prefix() {
+        let device = Device::Cpu;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "module.W2".to_string(),
+            Tensor::zeros((1,), DType::F32, &device).unwrap(),
+        );
+
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let vb = normalize_cellpose_weight_names(vb).unwrap();
+
+        assert!(vb.contains_tensor("W2"));
+        assert!(vb.get(1, "W2").is_ok());
+    }
+
+    #[test]
+    fn test_cp4_weight_check_rejects_missing_w2() {
+        let device = Device::Cpu;
+        let vb = VarBuilder::from_tensors(HashMap::new(), DType::F32, &device);
+
+        let err = match normalize_cellpose_weight_names(vb) {
+            Ok(_) => panic!("missing W2 should reject non-CP4 weights"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(err.contains("does not appear to be a CP4 model"));
     }
 }
