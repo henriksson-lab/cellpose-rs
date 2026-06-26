@@ -112,6 +112,109 @@ fn fill_holes_binary(mask: &Array2<bool>) -> Array2<bool> {
     filled
 }
 
+fn find_objects_3d(
+    masks: &Array3<i32>,
+) -> HashMap<
+    i32,
+    (
+        std::ops::Range<usize>,
+        std::ops::Range<usize>,
+        std::ops::Range<usize>,
+    ),
+> {
+    let (nz, ny, nx) = masks.dim();
+    let mut bounds: HashMap<i32, (usize, usize, usize, usize, usize, usize)> = HashMap::new();
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let v = masks[[z, y, x]];
+                if v == 0 {
+                    continue;
+                }
+                bounds
+                    .entry(v)
+                    .and_modify(|(zmin, zmax, ymin, ymax, xmin, xmax)| {
+                        *zmin = (*zmin).min(z);
+                        *zmax = (*zmax).max(z);
+                        *ymin = (*ymin).min(y);
+                        *ymax = (*ymax).max(y);
+                        *xmin = (*xmin).min(x);
+                        *xmax = (*xmax).max(x);
+                    })
+                    .or_insert((z, z, y, y, x, x));
+            }
+        }
+    }
+    bounds
+        .into_iter()
+        .map(|(k, (zmin, zmax, ymin, ymax, xmin, xmax))| {
+            (k, (zmin..zmax + 1, ymin..ymax + 1, xmin..xmax + 1))
+        })
+        .collect()
+}
+
+fn fill_holes_binary_3d(mask: &Array3<bool>) -> Array3<bool> {
+    let (nz, ny, nx) = mask.dim();
+    let mut exterior = Array3::<bool>::default((nz, ny, nx));
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let is_border =
+                    z == 0 || z == nz - 1 || y == 0 || y == ny - 1 || x == 0 || x == nx - 1;
+                if is_border && !mask[[z, y, x]] && !exterior[[z, y, x]] {
+                    exterior[[z, y, x]] = true;
+                    stack.push((z, y, x));
+                }
+            }
+        }
+    }
+
+    while let Some((z, y, x)) = stack.pop() {
+        for (dz, dy, dx) in [
+            (-1isize, 0isize, 0isize),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
+            let zz = z as isize + dz;
+            let yy = y as isize + dy;
+            let xx = x as isize + dx;
+            if zz < 0
+                || zz >= nz as isize
+                || yy < 0
+                || yy >= ny as isize
+                || xx < 0
+                || xx >= nx as isize
+            {
+                continue;
+            }
+            let zz = zz as usize;
+            let yy = yy as usize;
+            let xx = xx as usize;
+            if !exterior[[zz, yy, xx]] && !mask[[zz, yy, xx]] {
+                exterior[[zz, yy, xx]] = true;
+                stack.push((zz, yy, xx));
+            }
+        }
+    }
+
+    let mut filled = mask.clone();
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                if !exterior[[z, y, x]] {
+                    filled[[z, y, x]] = true;
+                }
+            }
+        }
+    }
+    filled
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -140,9 +243,7 @@ impl TqdmToLogger {
     }
 
     pub fn flush(&mut self) {
-        if !self.buf.is_empty() {
-            log::log!(self.level, "{}", self.buf);
-        }
+        log::log!(self.level, "{}", self.buf);
     }
 }
 
@@ -245,21 +346,14 @@ pub fn remove_small_masks(masks: &Array2<i32>, min_size: i32) -> Array2<i32> {
         return masks.clone();
     }
 
-    // Count pixels per label
-    let mut counts: HashMap<i32, i32> = HashMap::new();
-    for &v in masks.iter() {
-        if v > 0 {
-            *counts.entry(v).or_insert(0) += 1;
-        }
-    }
-
-    // Build old->new label mapping, skipping small masks
-    let mut labels: Vec<i32> = counts.keys().copied().collect();
-    labels.sort();
+    let (labels, counts) = unique_counts_sorted_2d(masks);
     let mut remap: HashMap<i32, i32> = HashMap::new();
     let mut new_label = 1i32;
-    for lbl in labels {
-        if counts[&lbl] >= min_size {
+    for (lbl, count) in labels.into_iter().zip(counts.into_iter()) {
+        if lbl == 0 {
+            continue;
+        }
+        if count >= min_size as usize {
             remap.insert(lbl, new_label);
             new_label += 1;
         }
@@ -285,7 +379,7 @@ pub fn remove_small_masks(masks: &Array2<i32>, min_size: i32) -> Array2<i32> {
 pub fn fill_holes_and_remove_small_masks(masks: &Array2<i32>, min_size: i32) -> Array2<i32> {
     // First pass: remove small masks before hole filling
     let mut masks = if min_size > 0 {
-        remove_small_masks(masks, min_size)
+        remove_small_masks_python_counts_2d(masks, min_size)
     } else {
         masks.clone()
     };
@@ -330,7 +424,7 @@ pub fn fill_holes_and_remove_small_masks(masks: &Array2<i32>, min_size: i32) -> 
     let masks = masks.mapv(|v| *label_map.get(&v).unwrap_or(&0));
 
     if min_size > 0 {
-        remove_small_masks(&masks, min_size)
+        remove_small_masks_python_counts_2d(&masks, min_size)
     } else {
         masks
     }
@@ -341,28 +435,34 @@ pub fn fill_holes_and_remove_small_masks(masks: &Array2<i32>, min_size: i32) -> 
 /// Counts and renumbers labels over the full volume, matching Cellpose's 3D
 /// small-mask behavior after stitching.
 pub fn fill_holes_and_remove_small_masks_3d(masks: &Array3<i32>, min_size: i32) -> Array3<i32> {
-    let nz = masks.shape()[0];
-    let ny = masks.shape()[1];
-    let nx = masks.shape()[2];
-    let mut out = if min_size > 0 {
-        remove_small_masks_3d(masks, min_size)
+    let masks = if min_size > 0 {
+        remove_small_masks_python_counts_3d(masks, min_size)
     } else {
         masks.clone()
     };
 
-    let labels = unique_nonzero_3d(&out);
-    for lbl in labels {
-        for z in 0..nz {
-            let slice = out.slice(s![z, .., ..]).to_owned();
-            let binary = slice.mapv(|v| v == lbl);
-            if !binary.iter().any(|&v| v) {
-                continue;
-            }
-            let filled = fill_holes_binary(&binary);
-            for r in 0..ny {
-                for c in 0..nx {
-                    if filled[[r, c]] && !binary[[r, c]] {
-                        out[[z, r, c]] = lbl;
+    let objects = find_objects_3d(&masks);
+    let max_label = masks.iter().copied().max().unwrap_or(0);
+    let mut out = Array3::<i32>::zeros(masks.dim());
+    let mut new_label = 0i32;
+
+    for old_lbl in 1..=max_label {
+        if let Some((zr, yr, xr)) = objects.get(&old_lbl) {
+            let sub = masks.slice(s![zr.clone(), yr.clone(), xr.clone()]);
+            let binary: Array3<bool> = sub.mapv(|v| v == old_lbl);
+            let filled = fill_holes_binary_3d(&binary);
+            new_label += 1;
+
+            let zstart = zr.start;
+            let ystart = yr.start;
+            let xstart = xr.start;
+            let (sz, sy, sx) = filled.dim();
+            for z in 0..sz {
+                for y in 0..sy {
+                    for x in 0..sx {
+                        if filled[[z, y, x]] {
+                            out[[zstart + z, ystart + y, xstart + x]] = new_label;
+                        }
                     }
                 }
             }
@@ -370,54 +470,42 @@ pub fn fill_holes_and_remove_small_masks_3d(masks: &Array3<i32>, min_size: i32) 
     }
 
     if min_size > 0 {
-        remove_small_masks_3d(&out, min_size)
+        remove_small_masks_python_counts_3d(&out, min_size)
     } else {
         out
     }
 }
 
-fn remove_small_masks_3d(masks: &Array3<i32>, min_size: i32) -> Array3<i32> {
+fn remove_small_masks_python_counts_2d(masks: &Array2<i32>, min_size: i32) -> Array2<i32> {
     if min_size <= 0 {
         return masks.clone();
     }
 
-    let mut counts: HashMap<i32, i32> = HashMap::new();
-    for &v in masks.iter() {
-        if v > 0 {
-            *counts.entry(v).or_insert(0) += 1;
-        }
-    }
+    let (labels, counts) = unique_counts_sorted_2d(masks);
+    let labels_to_remove: Vec<i32> = labels
+        .iter()
+        .skip(1)
+        .zip(counts.iter().skip(1))
+        .filter_map(|(&lbl, &count)| (count < min_size as usize).then_some(lbl))
+        .collect();
 
-    let mut labels: Vec<i32> = counts.keys().copied().collect();
-    labels.sort();
-    let mut remap: HashMap<i32, i32> = HashMap::new();
-    let mut new_label = 1i32;
-    for lbl in labels {
-        if counts[&lbl] >= min_size {
-            remap.insert(lbl, new_label);
-            new_label += 1;
-        }
-    }
-
-    masks.mapv(|v| {
-        if v == 0 {
-            0
-        } else {
-            *remap.get(&v).unwrap_or(&0)
-        }
-    })
+    mask_labels_and_renumber_2d(masks, &labels_to_remove)
 }
 
-fn unique_nonzero_3d(a: &Array3<i32>) -> Vec<i32> {
-    let mut set: Vec<i32> = Vec::new();
-    for &v in a.iter() {
-        if v > 0 {
-            if let Err(pos) = set.binary_search(&v) {
-                set.insert(pos, v);
-            }
-        }
+fn remove_small_masks_python_counts_3d(masks: &Array3<i32>, min_size: i32) -> Array3<i32> {
+    if min_size <= 0 {
+        return masks.clone();
     }
-    set
+
+    let (labels, counts) = unique_counts_sorted_3d(masks);
+    let labels_to_remove: Vec<i32> = labels
+        .iter()
+        .skip(1)
+        .zip(counts.iter().skip(1))
+        .filter_map(|(&lbl, &count)| (count < min_size as usize).then_some(lbl))
+        .collect();
+
+    mask_labels_and_renumber_3d(masks, &labels_to_remove)
 }
 
 /// Stitch 2D masks across z-slices into consistent 3D labelling using IoU overlap.
@@ -557,38 +645,22 @@ pub fn stitch_3d(masks: &Array3<i32>, stitch_threshold: f32) -> Array3<i32> {
     out
 }
 
-/// Compute the median cell diameter from a 2D label mask.
-///
-/// The diameter of each cell is estimated as `sqrt(area) / (sqrt(pi) / 2)`,
-/// which is the diameter of a circle with the same area.  Returns the median
-/// across all cells, or 0.0 if there are no cells.
-///
-/// Mirrors the first return value from `cellpose.utils.diameters`.
-pub fn diameters(masks: &Array2<i32>) -> f64 {
-    diameters_full(masks).0
-}
-
 /// Return the median diameter and per-mask square-root areas.
 ///
 /// This maps directly to Python `cellpose.utils.diameters`, which returns
 /// `(md, counts ** 0.5)`.
-pub fn diameters_full(masks: &Array2<i32>) -> (f64, Vec<f64>) {
-    let mut counts: HashMap<i32, u64> = HashMap::new();
-    for &v in masks.iter() {
-        if v > 0 {
-            *counts.entry(v).or_insert(0) += 1;
-        }
-    }
+pub fn diameters(masks: &Array2<i32>) -> (f64, Vec<f64>) {
+    let (_, counts) = unique_counts_sorted_2d(masks);
+    let counts = if counts.len() > 1 {
+        &counts[1..]
+    } else {
+        &[][..]
+    };
     if counts.is_empty() {
         return (0.0, Vec::new());
     }
 
-    let mut labels: Vec<i32> = counts.keys().copied().collect();
-    labels.sort_unstable();
-    let areas: Vec<f64> = labels
-        .iter()
-        .map(|label| (counts[label] as f64).sqrt())
-        .collect();
+    let areas: Vec<f64> = counts.iter().map(|&count| (count as f64).sqrt()).collect();
     let mut sorted_areas = areas.clone();
     sorted_areas.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
@@ -600,6 +672,16 @@ pub fn diameters_full(masks: &Array2<i32>) -> (f64, Vec<f64>) {
     };
 
     (median / (std::f64::consts::PI.sqrt() / 2.0), areas)
+}
+
+/// Scalar convenience for call sites that only need `diameters(masks)[0]`.
+pub fn diameter(masks: &Array2<i32>) -> f64 {
+    diameters(masks).0
+}
+
+/// Backwards-compatible alias for the tuple returned by [`diameters`].
+pub fn diameters_full(masks: &Array2<i32>) -> (f64, Vec<f64>) {
+    diameters(masks)
 }
 
 /// Create radius and coordinate grids for a patch around zero.
@@ -1120,26 +1202,11 @@ pub fn radius_distribution(masks: &Array2<i32>, bins: usize) -> (Vec<f32>, f64, 
     let counts = label_counts_present(masks);
     let radii: Vec<f64> = counts.iter().map(|&c| (c as f64).sqrt() * 0.5).collect();
     let mut hist = vec![0.0f32; bins];
-    if bins > 0 && !radii.is_empty() {
-        let mut min_radius = radii.iter().copied().fold(f64::INFINITY, f64::min);
-        let mut max_radius = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if min_radius == max_radius {
-            min_radius -= 0.5;
-            max_radius += 0.5;
-        }
-        let width = max_radius - min_radius;
-        for &r in &radii {
-            let mut idx = (((r - min_radius) / width) * bins as f64).floor() as usize;
-            if idx >= bins {
-                idx = bins - 1;
-            }
-            hist[idx] += 1.0;
-        }
-        let sum: f32 = hist.iter().sum();
-        if sum > 0.0 {
-            for h in &mut hist {
-                *h /= sum;
-            }
+    numpy_histogram_counts(&radii, bins, &mut hist);
+    let sum: f32 = hist.iter().sum();
+    if sum > 0.0 {
+        for h in &mut hist {
+            *h /= sum;
         }
     }
     let mut sqrt_counts: Vec<f64> = counts.iter().map(|&c| (c as f64).sqrt()).collect();
@@ -1149,10 +1216,8 @@ pub fn radius_distribution(masks: &Array2<i32>, bins: usize) -> (Vec<f32>, f64, 
 
 /// Ratio of 25th to 75th percentile of mask sizes.
 pub fn size_distribution(masks: &Array2<i32>) -> f64 {
-    let mut counts: Vec<f64> = label_counts_present(masks)
-        .into_iter()
-        .map(|c| c as f64)
-        .collect();
+    let (_, counts) = unique_counts_sorted_2d(masks);
+    let mut counts: Vec<f64> = counts.iter().skip(1).map(|&c| c as f64).collect();
     if counts.is_empty() {
         return f64::NAN;
     }
@@ -1177,6 +1242,28 @@ fn unique_nonzero(a: &Array2<i32>) -> Vec<i32> {
     set
 }
 
+fn unique_counts_sorted_2d(masks: &Array2<i32>) -> (Vec<i32>, Vec<usize>) {
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    for &v in masks {
+        *counts.entry(v).or_insert(0) += 1;
+    }
+    let mut labels: Vec<i32> = counts.keys().copied().collect();
+    labels.sort_unstable();
+    let values = labels.iter().map(|label| counts[label]).collect();
+    (labels, values)
+}
+
+fn unique_counts_sorted_3d(masks: &Array3<i32>) -> (Vec<i32>, Vec<usize>) {
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    for &v in masks {
+        *counts.entry(v).or_insert(0) += 1;
+    }
+    let mut labels: Vec<i32> = counts.keys().copied().collect();
+    labels.sort_unstable();
+    let values = labels.iter().map(|label| counts[label]).collect();
+    (labels, values)
+}
+
 fn renumber_by_unique(masks: &Array2<i32>) -> Array2<i32> {
     let mut labels: Vec<i32> = masks.iter().copied().collect();
     labels.sort_unstable();
@@ -1199,6 +1286,65 @@ fn renumber_by_unique_3d(masks: &Array3<i32>) -> Array3<i32> {
         .map(|(new, old)| (old, new as i32))
         .collect();
     masks.mapv(|v| remap[&v])
+}
+
+fn numpy_histogram_counts(values: &[f64], bins: usize, hist: &mut [f32]) {
+    if bins == 0 || values.is_empty() {
+        return;
+    }
+    let mut min_value = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut max_value = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if min_value == max_value {
+        min_value -= 0.5;
+        max_value += 0.5;
+    }
+    let width = (max_value - min_value) / bins as f64;
+    for &value in values {
+        let mut idx = ((value - min_value) / width).floor() as isize;
+        if idx < 0 {
+            idx = 0;
+        }
+        if idx as usize >= bins {
+            idx = bins as isize - 1;
+        }
+        hist[idx as usize] += 1.0;
+    }
+}
+
+fn mask_labels_and_renumber_2d(masks: &Array2<i32>, labels_to_remove: &[i32]) -> Array2<i32> {
+    let remove: std::collections::HashSet<i32> = labels_to_remove.iter().copied().collect();
+    let masked = masks.mapv(|v| if remove.contains(&v) { 0 } else { v });
+    renumber_positive_2d(&masked)
+}
+
+fn mask_labels_and_renumber_3d(masks: &Array3<i32>, labels_to_remove: &[i32]) -> Array3<i32> {
+    let remove: std::collections::HashSet<i32> = labels_to_remove.iter().copied().collect();
+    let masked = masks.mapv(|v| if remove.contains(&v) { 0 } else { v });
+    renumber_positive_3d(&masked)
+}
+
+fn renumber_positive_2d(masks: &Array2<i32>) -> Array2<i32> {
+    let mut labels: Vec<i32> = masks.iter().copied().filter(|&v| v > 0).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let remap: HashMap<i32, i32> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(new, old)| (old, new as i32 + 1))
+        .collect();
+    masks.mapv(|v| if v > 0 { remap[&v] } else { 0 })
+}
+
+fn renumber_positive_3d(masks: &Array3<i32>) -> Array3<i32> {
+    let mut labels: Vec<i32> = masks.iter().copied().filter(|&v| v > 0).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let remap: HashMap<i32, i32> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(new, old)| (old, new as i32 + 1))
+        .collect();
+    masks.mapv(|v| if v > 0 { remap[&v] } else { 0 })
 }
 
 fn label_counts_by_index(masks: &Array2<i32>) -> Vec<usize> {
@@ -1542,6 +1688,16 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_small_masks_removes_first_foreground_label_like_python() {
+        let masks = array![[1, 2], [2, 2],];
+        let result = remove_small_masks(&masks, 4);
+        assert_eq!(result[[0, 0]], 0);
+        assert_eq!(result[[0, 1]], 0);
+        assert_eq!(result[[1, 0]], 0);
+        assert_eq!(result[[1, 1]], 0);
+    }
+
+    #[test]
     fn test_fill_holes_simple() {
         // A mask with a hole in the center
         #[rustfmt::skip]
@@ -1595,25 +1751,41 @@ mod tests {
     }
 
     #[test]
+    fn test_fill_holes_all_foreground_skips_first_unique_for_min_size_like_python() {
+        let masks = Array2::<i32>::from_elem((2, 2), 1);
+        let result = fill_holes_and_remove_small_masks(&masks, 99);
+        assert!(result.iter().all(|&v| v == 1));
+    }
+
+    #[test]
     fn test_diameters_single_cell() {
-        // 4 pixels → sqrt(4)=2 → median=2 → diam = 2 / (sqrt(pi)/2)
-        let masks = array![[1, 1], [1, 1],];
-        let d = diameters(&masks);
-        let expected = 2.0 / (std::f64::consts::PI.sqrt() / 2.0);
+        let masks = array![[0, 1], [1, 1],];
+        let (d, areas) = diameters(&masks);
+        let expected = (3.0f64).sqrt() / (std::f64::consts::PI.sqrt() / 2.0);
+        assert_eq!(areas, vec![(3.0f64).sqrt()]);
         assert!((d - expected).abs() < 1e-10);
+        assert!((diameter(&masks) - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_diameters_all_foreground_skips_first_unique_like_python() {
+        let masks = array![[1, 1], [1, 1],];
+        assert_eq!(diameters(&masks), (0.0, Vec::new()));
+        assert_eq!(diameters_full(&masks), (0.0, Vec::new()));
     }
 
     #[test]
     fn test_diameters_empty() {
         let masks = Array2::<i32>::zeros((3, 3));
-        assert_eq!(diameters(&masks), 0.0);
+        assert_eq!(diameter(&masks), 0.0);
+        assert_eq!(diameters(&masks), (0.0, Vec::new()));
         assert_eq!(diameters_full(&masks), (0.0, Vec::new()));
     }
 
     #[test]
-    fn test_diameters_full_returns_python_tuple_data() {
+    fn test_diameters_returns_python_tuple_data() {
         let masks = array![[1, 1, 0], [1, 0, 2], [0, 2, 2]];
-        let (median, areas) = diameters_full(&masks);
+        let (median, areas) = diameters(&masks);
         assert_eq!(areas, vec![(3.0f64).sqrt(), (3.0f64).sqrt()]);
         let expected = (3.0f64).sqrt() / (std::f64::consts::PI.sqrt() / 2.0);
         assert!((median - expected).abs() < 1e-10);
@@ -1724,6 +1896,35 @@ mod tests {
     }
 
     #[test]
+    fn test_fill_holes_3d_fills_enclosed_volume_hole() {
+        let mut vol = Array3::<i32>::from_elem((3, 3, 3), 1);
+        vol[[1, 1, 1]] = 0;
+
+        let filled = fill_holes_and_remove_small_masks_3d(&vol, 0);
+
+        assert_eq!(filled[[1, 1, 1]], 1);
+        assert!(filled.iter().all(|&v| v == 1));
+    }
+
+    #[test]
+    fn test_fill_holes_3d_renumbers_noncontiguous_labels() {
+        let mut vol = Array3::<i32>::zeros((1, 3, 3));
+        vol[[0, 1, 1]] = 3;
+
+        let filled = fill_holes_and_remove_small_masks_3d(&vol, 0);
+
+        assert_eq!(filled[[0, 1, 1]], 1);
+        assert_eq!(filled.iter().copied().max().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_fill_holes_3d_all_foreground_skips_first_unique_for_min_size_like_python() {
+        let vol = Array3::<i32>::from_elem((2, 2, 2), 1);
+        let filled = fill_holes_and_remove_small_masks_3d(&vol, 99);
+        assert!(filled.iter().all(|&v| v == 1));
+    }
+
+    #[test]
     fn test_distance_to_boundary_single() {
         #[rustfmt::skip]
         let masks = array![
@@ -1794,6 +1995,10 @@ mod tests {
         assert!((hist.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!(md > 0.0);
         assert_eq!(radii.len(), 2);
+        assert_eq!(size_distribution(&masks), 1.0);
+
+        let all_foreground = array![[1, 1], [1, 1]];
+        assert!(size_distribution(&all_foreground).is_nan());
 
         assert_eq!(get_mask_perimeters(&masks).len(), 3);
         assert_eq!(get_mask_compactness(&masks).len(), 3);
@@ -1801,6 +2006,26 @@ mod tests {
         assert_eq!(convexity.len(), 3);
         assert_eq!(solidity.len(), 3);
         assert_eq!(compactness.len(), 3);
+    }
+
+    #[test]
+    fn test_radius_distribution_empty_matches_python_histogram_and_nan_median_fixup() {
+        let masks = Array2::<i32>::zeros((3, 3));
+        let (hist, md, radii) = radius_distribution(&masks, 4);
+
+        assert_eq!(hist, vec![0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(md, 0.0);
+        assert!(radii.is_empty());
+    }
+
+    #[test]
+    fn test_radius_distribution_single_value_uses_numpy_histogram_range_expansion() {
+        let masks = Array2::<i32>::from_elem((2, 2), 1);
+        let (hist, md, radii) = radius_distribution(&masks, 4);
+
+        assert_eq!(hist, vec![0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(radii, vec![1.0]);
+        assert!((md - (1.0 / (std::f64::consts::PI.sqrt() / 2.0))).abs() < 1e-10);
     }
 
     #[test]

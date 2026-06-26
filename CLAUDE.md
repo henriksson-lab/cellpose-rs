@@ -11,13 +11,11 @@ The original Python codebase is in `orig-cellpose/` as reference.
 ## Build Commands
 
 ```bash
-cargo build                          # build all crates (CPU only)
-cargo build --features cuda          # build with CUDA GPU support
-cargo build --features metal         # build with Apple Metal GPU support
-cargo test                           # run all tests
-cargo test -p cellpose               # run only library tests
-cargo test test_name                 # run a single test by name
-cargo run -p cellpose-cli -- --help  # run the CLI
+make check                           # offline all-target workspace check
+make test                            # offline library + CLI tests
+make verify                          # fmt, diff check, tests, integration gates
+CARGO_TARGET_DIR=/tmp/cellpose-rs-target cargo test --offline test_name
+CARGO_TARGET_DIR=/tmp/cellpose-rs-target cargo run --offline -p cellpose-cli -- --help
 ```
 
 ## Workspace Structure
@@ -34,11 +32,12 @@ src/
   network.rs       # ViT-SAM architecture in candle
   models.rs        # CellposeModel pub API (2D + 3D inference)
   utils.rs         # mask post-processing, hole filling, stitching
-  metrics.rs       # evaluation metrics (stub)
-  train.rs         # training pipeline (stub)
+  metrics.rs       # evaluation metrics
+  train.rs         # training pipeline
+  plot.rs          # summary figures, outlines, mask overlays
 cellpose-cli/      # binary crate
   Cargo.toml
-  src/main.rs      # clap-based CLI (basic scaffold)
+  src/main.rs      # clap-based CLI with Python-style flags
 tests/
   integration_demo_images.rs  # I/O + transforms on real demo images
   integration_inference.rs    # end-to-end inference tests (requires model weights)
@@ -50,21 +49,22 @@ tests/
 |--------|------|--------|
 | `transforms.py` | `transforms.rs` | Implemented |
 | `io.py` | `io.rs` | Implemented |
-| `models.py` | `models.rs` | Implemented (2D full, 3D per-slice) |
+| `models.py` | `models.rs` | Implemented (2D and 3D eval paths) |
 | `vit_sam.py` | `network.rs` | Implemented |
 | `core.py` | `core.rs` | Implemented (run_net, run_3d) |
 | `dynamics.py` | `dynamics.rs` | Implemented |
 | `utils.py` | `utils.rs` | Implemented |
-| `metrics.py` | `metrics.rs` | Stub |
-| `train.py` | `train.rs` | Stub |
-| `cli.py` | `cellpose-cli/main.rs` | Basic scaffold |
+| `metrics.py` | `metrics.rs` | Implemented |
+| `train.py` | `train.rs` | Implemented |
+| `plot.py` | `plot.rs` | Implemented |
+| `cli.py` | `cellpose-cli/main.rs` | Implemented |
 
 ## Model Weights
 
-The pretrained CP-SAM model must be at `~/.cellpose/models/cpsam_global.safetensors`.
-This file is created by interpolating rel_pos embeddings from the original `cpsam.safetensors`
-to support all-global attention (matching Python cellpose behavior), since candle's SAM
-implementation does not support runtime rel_pos interpolation.
+The default CP-SAM model is cached at `~/.cellpose/models/cpsam`, or under
+`CELLPOSE_LOCAL_MODELS_PATH` when that environment variable is set. Use
+`cellpose --download_model` or `cellpose::models::cache_cpsam_model_path()` to
+populate the cache.
 
 ## Key Dependencies
 

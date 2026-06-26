@@ -8,6 +8,7 @@ use ndarray::Array2;
 use crate::error::{CellposeError, Result};
 
 pub type AveragePrecision = (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>);
+pub type AveragePrecisionSingle = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// Return best-matched IoU per true mask and the matched predicted label.
 ///
@@ -82,6 +83,26 @@ pub fn average_precision(
     Ok((ap, tp, fp, fn_))
 }
 
+/// Single-mask convenience matching Python's non-list `average_precision` return shape.
+///
+/// Python unwraps the leading image axis when `masks_true`/`masks_pred` are
+/// arrays instead of lists. Rust keeps the list API in [`average_precision`],
+/// and this helper exposes the corresponding one-dimensional tuple.
+pub fn average_precision_single(
+    masks_true: &Array2<i32>,
+    masks_pred: &Array2<i32>,
+    threshold: &[f32],
+) -> Result<AveragePrecisionSingle> {
+    let (mut ap, mut tp, mut fp, mut fn_) =
+        average_precision(&[masks_true.clone()], &[masks_pred.clone()], threshold)?;
+    Ok((
+        ap.pop().unwrap_or_default(),
+        tp.pop().unwrap_or_default(),
+        fp.pop().unwrap_or_default(),
+        fn_.pop().unwrap_or_default(),
+    ))
+}
+
 /// AJI = intersection of all matched masks divided by foreground union.
 pub fn aggregated_jaccard_index(
     masks_true: &[Array2<i32>],
@@ -103,6 +124,7 @@ pub fn aggregated_jaccard_index(
             .filter(|(&t, &p)| t > 0 || p > 0)
             .count();
         if union == 0 {
+            aji[n] = f32::NAN;
             continue;
         }
         let mut matched_overlap = 0usize;
@@ -128,7 +150,7 @@ pub fn boundary_scores(
         ));
     }
 
-    let diams: Vec<f64> = masks_true.iter().map(crate::utils::diameters).collect();
+    let diams: Vec<f64> = masks_true.iter().map(crate::utils::diameter).collect();
     let mut precision = vec![vec![0.0f32; masks_true.len()]; scales.len()];
     let mut recall = vec![vec![0.0f32; masks_true.len()]; scales.len()];
     let mut fscore = vec![vec![0.0f32; masks_true.len()]; scales.len()];
@@ -147,14 +169,16 @@ pub fn boundary_scores(
             let filt = rs.mapv(|r| r <= diam);
 
             let otrue = crate::utils::masks_to_outlines(&masks_true[n]);
-            let otrue = convolve_bool_any_reflect(&otrue, &filt);
+            let otrue = convolve_bool_sum_reflect(&otrue, &filt);
             let opred = crate::utils::masks_to_outlines(&masks_pred[n]);
-            let opred = convolve_bool_any_reflect(&opred, &filt);
+            let opred = convolve_bool_sum_reflect(&opred, &filt);
 
             let mut tp = 0usize;
             let mut fp = 0usize;
             let mut fn_ = 0usize;
             for (&t, &p) in otrue.iter().zip(opred.iter()) {
+                let t = t == 1;
+                let p = p == 1;
                 if t && p {
                     tp += 1;
                 } else if !t && p {
@@ -184,6 +208,7 @@ pub fn boundary_scores(
     Ok((precision, recall, fscore))
 }
 
+/// Rust-style public equivalent of Python's `_intersection_over_union`.
 pub fn intersection_over_union(
     masks_true: &Array2<i32>,
     masks_pred: &Array2<i32>,
@@ -212,7 +237,7 @@ pub fn intersection_over_union(
     Ok(iou)
 }
 
-/// Public snake_case equivalent of Python's internal `_intersection_over_union`.
+/// Python-compatible alias for [`intersection_over_union`].
 pub fn _intersection_over_union(
     masks_true: &Array2<i32>,
     masks_pred: &Array2<i32>,
@@ -220,45 +245,11 @@ pub fn _intersection_over_union(
     intersection_over_union(masks_true, masks_pred)
 }
 
-/// Public snake_case equivalent of Python's internal `_label_overlap`.
-pub fn _label_overlap(
+/// Rust-style public equivalent of Python's `_label_overlap`.
+pub fn label_overlap(
     masks_true: &Array2<i32>,
     masks_pred: &Array2<i32>,
 ) -> Result<Vec<Vec<usize>>> {
-    label_overlap(masks_true, masks_pred)
-}
-
-/// Public snake_case equivalent of Python's internal `_true_positive`.
-pub fn _true_positive(iou: &[Vec<f32>], threshold: f32) -> usize {
-    true_positive(iou, threshold)
-}
-
-fn true_positive(iou: &[Vec<f32>], threshold: f32) -> usize {
-    if iou.is_empty() || iou[0].is_empty() {
-        return 0;
-    }
-    let costs = costs_for_iou(iou, threshold);
-    linear_sum_assignment(&costs)
-        .into_iter()
-        .filter(|&(r, c)| iou[r][c] >= threshold)
-        .count()
-}
-
-fn costs_for_iou(iou: &[Vec<f32>], threshold: f32) -> Vec<Vec<f64>> {
-    let n_min = iou.len().min(iou[0].len()).max(1) as f64;
-    iou.iter()
-        .map(|row| {
-            row.iter()
-                .map(|&v| {
-                    let hit = if v >= threshold { 1.0 } else { 0.0 };
-                    -hit - v as f64 / (2.0 * n_min)
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn label_overlap(masks_true: &Array2<i32>, masks_pred: &Array2<i32>) -> Result<Vec<Vec<usize>>> {
     if masks_true.len() != masks_pred.len() {
         return Err(CellposeError::Shape(
             "masks_true.size != masks_pred.size".into(),
@@ -279,6 +270,45 @@ fn label_overlap(masks_true: &Array2<i32>, masks_pred: &Array2<i32>) -> Result<V
     Ok(overlap)
 }
 
+/// Python-compatible alias for [`label_overlap`].
+pub fn _label_overlap(
+    masks_true: &Array2<i32>,
+    masks_pred: &Array2<i32>,
+) -> Result<Vec<Vec<usize>>> {
+    label_overlap(masks_true, masks_pred)
+}
+
+/// Rust-style public equivalent of Python's `_true_positive`.
+pub fn true_positive(iou: &[Vec<f32>], threshold: f32) -> usize {
+    if iou.is_empty() || iou[0].is_empty() {
+        return 0;
+    }
+    let costs = costs_for_iou(iou, threshold);
+    linear_sum_assignment(&costs)
+        .into_iter()
+        .filter(|&(r, c)| iou[r][c] >= threshold)
+        .count()
+}
+
+/// Python-compatible alias for [`true_positive`].
+pub fn _true_positive(iou: &[Vec<f32>], threshold: f32) -> usize {
+    true_positive(iou, threshold)
+}
+
+fn costs_for_iou(iou: &[Vec<f32>], threshold: f32) -> Vec<Vec<f64>> {
+    let n_min = iou.len().min(iou[0].len()).max(1) as f64;
+    iou.iter()
+        .map(|row| {
+            row.iter()
+                .map(|&v| {
+                    let hit = if v >= threshold { 1.0 } else { 0.0 };
+                    -hit - v as f64 / (2.0 * n_min)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn submatrix_without_background(iou: &[Vec<f32>], n_true: usize, n_pred: usize) -> Vec<Vec<f32>> {
     (0..n_true)
         .map(|r| (0..n_pred).map(|c| iou[r + 1][c + 1]).collect())
@@ -296,17 +326,17 @@ fn unique_count_minus_background(masks: &Array2<i32>) -> usize {
     labels.len().saturating_sub(1)
 }
 
-fn convolve_bool_any_reflect(input: &Array2<bool>, filter: &Array2<bool>) -> Array2<bool> {
+fn convolve_bool_sum_reflect(input: &Array2<bool>, filter: &Array2<bool>) -> Array2<u32> {
     let (h, w) = input.dim();
     let (fh, fw) = filter.dim();
     let cy = fh as isize / 2;
     let cx = fw as isize / 2;
-    let mut out = Array2::<bool>::default((h, w));
+    let mut out = Array2::<u32>::zeros((h, w));
 
     for y in 0..h {
         for x in 0..w {
-            let mut any = false;
-            'filter: for fy in 0..fh {
+            let mut sum = 0u32;
+            for fy in 0..fh {
                 for fx in 0..fw {
                     if !filter[[fy, fx]] {
                         continue;
@@ -314,12 +344,11 @@ fn convolve_bool_any_reflect(input: &Array2<bool>, filter: &Array2<bool>) -> Arr
                     let iy = reflect_index(y as isize + fy as isize - cy, h);
                     let ix = reflect_index(x as isize + fx as isize - cx, w);
                     if input[[iy, ix]] {
-                        any = true;
-                        break 'filter;
+                        sum += 1;
                     }
                 }
             }
-            out[[y, x]] = any;
+            out[[y, x]] = sum;
         }
     }
 
@@ -458,6 +487,19 @@ mod tests {
     }
 
     #[test]
+    fn average_precision_single_returns_python_non_list_shape() {
+        let true_masks = array![[1, 1, 0], [0, 2, 2]];
+        let pred_masks = array![[1, 1, 0], [0, 3, 3]];
+        let (ap, tp, fp, fn_) =
+            average_precision_single(&true_masks, &pred_masks, &[0.5, 0.75]).unwrap();
+
+        assert_eq!(tp, vec![2.0, 2.0]);
+        assert_eq!(fp, vec![0.0, 0.0]);
+        assert_eq!(fn_, vec![0.0, 0.0]);
+        assert_eq!(ap, vec![1.0, 1.0]);
+    }
+
+    #[test]
     fn average_precision_uses_python_unique_minus_background_count() {
         let true_masks = array![[1, 1], [2, 2]];
         let pred_masks = array![[1, 1], [2, 2]];
@@ -482,12 +524,19 @@ mod tests {
     }
 
     #[test]
-    fn boundary_scores_returns_perfect_scores_for_identical_masks() {
+    fn boundary_scores_uses_python_exact_convolution_count_semantics() {
         let masks = array![[0, 1], [0, 1]];
         let (precision, recall, fscore) =
             boundary_scores(&[masks.clone()], &[masks], &[1.0]).unwrap();
-        assert_eq!(precision, vec![vec![1.0]]);
-        assert_eq!(recall, vec![vec![1.0]]);
-        assert_eq!(fscore, vec![vec![1.0]]);
+        assert!(precision[0][0].is_nan());
+        assert!(recall[0][0].is_nan());
+        assert!(fscore[0][0].is_nan());
+    }
+
+    #[test]
+    fn aggregated_jaccard_index_empty_union_is_nan_like_python() {
+        let masks = Array2::<i32>::zeros((2, 2));
+        let aji = aggregated_jaccard_index(&[masks.clone()], &[masks]).unwrap();
+        assert!(aji[0].is_nan());
     }
 }

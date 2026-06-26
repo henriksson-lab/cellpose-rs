@@ -50,10 +50,12 @@ pub struct TransformerConfig {
     pub backbone: Backbone,
     /// Patch size (token spatial resolution). Default: 8.
     pub ps: usize,
-    /// Number of output channels (dx, dy, cellprob). Default: 3.
+    /// Number of output channels (dY, dX, cellprob). Default: 3.
     pub nout: usize,
     /// Input tile size for position embeddings. Default: 256.
     pub bsize: usize,
+    /// Fraction of layers randomly dropped during training. Default: 0.4.
+    pub rdrop: f32,
 }
 
 impl Default for TransformerConfig {
@@ -63,6 +65,7 @@ impl Default for TransformerConfig {
             ps: 8,
             nout: 3,
             bsize: 256,
+            rdrop: 0.4,
         }
     }
 }
@@ -78,6 +81,12 @@ pub struct Transformer {
     w2: Tensor,
     pub diam_labels: f32,
     pub diam_mean: f32,
+    /// Python `Transformer.rdrop`; retained as exposed constructor state.
+    pub rdrop: f32,
+    /// Requested model dtype, matching Python `Transformer.dtype`.
+    pub dtype: DType,
+    /// Actual execution dtype used by Candle weights.
+    pub execution_dtype: DType,
     pub config: TransformerConfig,
 }
 
@@ -104,6 +113,16 @@ impl Transformer {
     /// - `W2`
     /// - `diam_labels`, `diam_mean`
     pub fn new(config: &TransformerConfig, vb: VarBuilder) -> Result<Self> {
+        let dtype = vb.dtype();
+        Self::new_with_dtype_state(config, vb, dtype, dtype)
+    }
+
+    fn new_with_dtype_state(
+        config: &TransformerConfig,
+        vb: VarBuilder,
+        requested_dtype: DType,
+        execution_dtype: DType,
+    ) -> Result<Self> {
         let bb = config.backbone;
         let ps = config.ps;
         let nout = config.nout;
@@ -159,6 +178,9 @@ impl Transformer {
             w2,
             diam_labels,
             diam_mean,
+            rdrop: config.rdrop,
+            dtype: requested_dtype,
+            execution_dtype,
             config: config.clone(),
         })
     }
@@ -213,6 +235,16 @@ impl Transformer {
     pub fn w2_dtype(&self) -> DType {
         self.w2.dtype()
     }
+
+    /// Get the dtype requested by the caller, matching Python `Transformer.dtype`.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Get the dtype Candle actually executes with.
+    pub fn execution_dtype(&self) -> DType {
+        self.execution_dtype
+    }
 }
 
 /// Load a Cellpose-SAM model from a .pth or .safetensors file.
@@ -240,11 +272,8 @@ pub fn load_model_with_dtype(
     device: &Device,
     dtype: DType,
 ) -> Result<Transformer> {
-    let dtype = if dtype == DType::BF16 && matches!(device, Device::Cpu) {
-        DType::F32
-    } else {
-        dtype
-    };
+    let requested_dtype = dtype;
+    let execution_dtype = execution_dtype(dtype, device);
 
     let ext = path
         .extension()
@@ -261,22 +290,26 @@ pub fn load_model_with_dtype(
 
     let vb = normalize_cellpose_weight_names(vb)?;
 
-    let vb = if dtype != DType::F32 {
-        vb.to_dtype(dtype)
+    let vb = if execution_dtype != DType::F32 {
+        vb.to_dtype(execution_dtype)
     } else {
         vb
     };
 
-    Transformer::new(config, vb)
+    Transformer::new_with_dtype_state(config, vb, requested_dtype, execution_dtype)
 }
 
-fn default_inference_dtype(device: &Device) -> DType {
-    // Python defaults CP-SAM to bfloat16. Candle's CPU matmul path does not
-    // support BF16 here, so CPU falls back to F32 while accelerators keep BF16.
-    if matches!(device, Device::Cpu) {
+pub fn default_inference_dtype(_device: &Device) -> DType {
+    // Python defaults CP-SAM to bfloat16 regardless of device. The loader may
+    // still coerce the execution dtype for Candle backends that cannot run it.
+    DType::BF16
+}
+
+pub fn execution_dtype(dtype: DType, device: &Device) -> DType {
+    if dtype == DType::BF16 && matches!(device, Device::Cpu) {
         DType::F32
     } else {
-        DType::BF16
+        dtype
     }
 }
 
@@ -518,6 +551,7 @@ mod tests {
         assert_eq!(cfg.ps, 8);
         assert_eq!(cfg.nout, 3);
         assert_eq!(cfg.bsize, 256);
+        assert_eq!(cfg.rdrop, 0.4);
     }
 
     #[test]
@@ -575,5 +609,25 @@ mod tests {
         };
 
         assert!(err.contains("does not appear to be a CP4 model"));
+    }
+
+    #[test]
+    fn default_dtype_matches_python_bfloat16_request() {
+        assert_eq!(default_inference_dtype(&Device::Cpu), DType::BF16);
+    }
+
+    #[test]
+    fn cpu_execution_dtype_falls_back_from_bfloat16() {
+        assert_eq!(execution_dtype(DType::BF16, &Device::Cpu), DType::F32);
+        assert_eq!(execution_dtype(DType::F32, &Device::Cpu), DType::F32);
+    }
+
+    #[test]
+    fn requested_dtype_remains_separate_from_cpu_execution_fallback() {
+        let requested = default_inference_dtype(&Device::Cpu);
+        let executed = execution_dtype(requested, &Device::Cpu);
+
+        assert_eq!(requested, DType::BF16);
+        assert_eq!(executed, DType::F32);
     }
 }

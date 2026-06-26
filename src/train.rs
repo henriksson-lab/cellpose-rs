@@ -30,8 +30,8 @@ pub struct TrainConfig {
     pub n_epochs: usize,
     /// Batch size (default 1).
     pub batch_size: usize,
-    /// Tile size for training crops (default 256).
-    pub crop_size: usize,
+    /// Tile size for training crops (default 256), matching Python `bsize`.
+    pub bsize: usize,
     /// Random scaling range (default 0.5, gives scale in [0.75, 1.25]).
     pub scale_range: f64,
     /// Minimum masks per image to include in training (default 5).
@@ -56,6 +56,8 @@ pub struct TrainConfig {
     pub channel_axis: Option<usize>,
     /// Kept for Python API parity. Rust callers pass loaded arrays to `train_seg`.
     pub load_files: bool,
+    /// Compute and write `*_flows.tif` files from mask labels before file-list training.
+    pub compute_flows: bool,
     /// Layer dropout fraction during training (default 0.4).
     pub rdrop: f64,
     /// Rescale objects to the model's mean diameter during training (default false).
@@ -108,7 +110,7 @@ impl Default for TrainConfig {
             weight_decay: 0.1,
             n_epochs: 100,
             batch_size: 1,
-            crop_size: 256,
+            bsize: 256,
             scale_range: 0.5,
             min_train_masks: 5,
             save_every: 100,
@@ -121,6 +123,7 @@ impl Default for TrainConfig {
             normalize_params: Some(NormalizeParams::default()),
             channel_axis: None,
             load_files: true,
+            compute_flows: false,
             rdrop: 0.4,
             rescale: false,
             mask_filter: "_masks".to_string(),
@@ -299,6 +302,10 @@ fn epoch_indices(n: usize, n_per_epoch: usize, probs: &[f64], rng: &mut impl Rng
     }
 }
 
+fn should_eval_test_epoch(epoch: usize) -> bool {
+    epoch == 5 || epoch % 10 == 0
+}
+
 fn filter_probs(
     probs: &Option<Vec<f64>>,
     kept_indices: Option<&[usize]>,
@@ -320,32 +327,98 @@ fn filter_probs(
     Ok(Some(kept_indices.iter().map(|&idx| probs[idx]).collect()))
 }
 
-fn image_to_train_channels(img: &ArrayD<f32>, config: &TrainConfig) -> Result<Array3<f32>> {
-    let mut conv = transforms::convert_image(img, config.channel_axis, None, false)?;
+fn reshape_norm_inner(
+    img: &ArrayD<f32>,
+    config: &TrainConfig,
+    skip_reshape_if_channel_first_three: bool,
+) -> Result<ArrayD<f32>> {
+    let mut out = match img.ndim() {
+        2 => {
+            let (h, w) = (img.shape()[0], img.shape()[1]);
+            let mut out = Array3::<f32>::zeros((3, h, w));
+            for y in 0..h {
+                for x in 0..w {
+                    out[[0, y, x]] = img[ndarray::IxDyn(&[y, x])];
+                }
+            }
+            out.into_dyn()
+        }
+        3 => {
+            let shape = img.shape();
+            let channel_axis = match config.channel_axis {
+                // Python skips the reshape block entirely when inputs are already
+                // channel-first three-channel arrays across the whole input list.
+                _ if skip_reshape_if_channel_first_three && shape[0] == 3 => 0,
+                Some(axis) => axis.min(2),
+                None => shape
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, dim)| *dim)
+                    .map(|(axis, _)| axis)
+                    .unwrap_or(0)
+                    .min(2),
+            };
+            let channel_first = if channel_axis == 0 {
+                img.clone()
+            } else {
+                let mut axes: Vec<usize> = (0..3).collect();
+                axes.remove(channel_axis);
+                axes.insert(0, channel_axis);
+                img.clone().permuted_axes(ndarray::IxDyn(&axes))
+            };
+            let shape = channel_first.shape();
+            let (c, h, w) = (shape[0], shape[1], shape[2]);
+            if c == 1 {
+                let mut out = ArrayD::<f32>::zeros(ndarray::IxDyn(&[3, 1, h, w]));
+                for y in 0..h {
+                    for x in 0..w {
+                        out[ndarray::IxDyn(&[0, 0, y, x])] =
+                            channel_first[ndarray::IxDyn(&[0, y, x])];
+                    }
+                }
+                out
+            } else {
+                let mut out = Array3::<f32>::zeros((3, h, w));
+                for ch in 0..c.min(3) {
+                    for y in 0..h {
+                        for x in 0..w {
+                            out[[ch, y, x]] = channel_first[ndarray::IxDyn(&[ch, y, x])];
+                        }
+                    }
+                }
+                out.into_dyn()
+            }
+        }
+        ndim => {
+            return Err(CellposeError::Shape(format!(
+                "training data is {ndim}-dimensional (should be 2D or 3D array)"
+            )));
+        }
+    };
+
     if let Some(params) = &config.normalize_params {
-        if params.normalize
-            || params.lowhigh.is_some()
-            || params.percentile.is_some()
-            || params.invert
-            || params.sharpen_radius > 0.0
-            || params.smooth_radius > 0.0
-            || params.tile_norm_blocksize > 0
-        {
-            conv = transforms::normalize_img(&conv, params)?;
+        if params.normalize {
+            let mut params = params.clone();
+            params.axis = 0;
+            out = transforms::normalize_img(&out, &params)?;
         }
     }
 
-    let shape = conv.shape();
-    let (h, w, c) = (shape[0], shape[1], shape.get(2).copied().unwrap_or(1));
-    let mut out = ndarray::Array3::<f32>::zeros((3, h, w));
-    for ch in 0..c.min(3) {
-        for y in 0..h {
-            for x in 0..w {
-                out[[ch, y, x]] = conv[ndarray::IxDyn(&[y, x, ch])];
-            }
-        }
-    }
     Ok(out)
+}
+
+fn reshape_norm(img: &ArrayD<f32>, config: &TrainConfig) -> Result<ArrayD<f32>> {
+    reshape_norm_inner(img, config, img.ndim() == 3 && img.shape()[0] == 3)
+}
+
+fn reshape_norm_list(images: &[ArrayD<f32>], config: &TrainConfig) -> Result<Vec<ArrayD<f32>>> {
+    let skip_reshape = images
+        .iter()
+        .all(|img| img.ndim() == 3 && img.shape()[0] == 3);
+    images
+        .iter()
+        .map(|img| reshape_norm_inner(img, config, skip_reshape))
+        .collect()
 }
 
 fn label_file_for_image(image_file: &Path) -> PathBuf {
@@ -358,27 +431,78 @@ fn label_file_for_image(image_file: &Path) -> PathBuf {
     ))
 }
 
-fn load_label_stack(label_file: &Path) -> Result<Array3<i32>> {
+fn mask_file_for_image(image_file: &Path, mask_filter: &str) -> PathBuf {
+    image_file.with_extension("").with_file_name(format!(
+        "{}{}.tif",
+        image_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(""),
+        mask_filter
+    ))
+}
+
+fn count_masks(masks: &Array2<i32>) -> usize {
+    let mut labels: Vec<i32> = masks.iter().copied().filter(|&label| label > 0).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    labels.len()
+}
+
+fn compute_flow_file_for_image(
+    image_file: &Path,
+    label_file: Option<&Path>,
+    mask_filter: &str,
+) -> Result<PathBuf> {
+    let flow_file = label_file
+        .filter(|path| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|stem| stem.ends_with("_flows"))
+                .unwrap_or(false)
+        })
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| label_file_for_image(image_file));
+    let mask_file = label_file
+        .filter(|path| path.exists())
+        .filter(|path| path != &flow_file)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| mask_file_for_image(image_file, mask_filter));
+
+    let label = load_label_stack(&mask_file)?;
+    let mask: Array2<i32> = label.slice(s![0, .., ..]).mapv(|v| v as i32);
+    let (h, w) = mask.dim();
+    let mut mask_stack = Array3::<i32>::zeros((1, h, w));
+    mask_stack.slice_mut(s![0, .., ..]).assign(&mask);
+    let flow = dynamics::labels_to_flows(&[mask_stack], true, None)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CellposeError::Compute("labels_to_flows returned no flows".into()))?;
+    io::imsave(&flow_file, &flow.into_dyn())?;
+    Ok(flow_file)
+}
+
+fn load_label_stack(label_file: &Path) -> Result<Array3<f32>> {
     let label = io::imread(label_file)?;
     let shape = label.shape();
     match shape.len() {
         2 => {
             let (h, w) = (shape[0], shape[1]);
-            let mut out = Array3::<i32>::zeros((1, h, w));
+            let mut out = Array3::<f32>::zeros((1, h, w));
             for y in 0..h {
                 for x in 0..w {
-                    out[[0, y, x]] = label[ndarray::IxDyn(&[y, x])] as i32;
+                    out[[0, y, x]] = label[ndarray::IxDyn(&[y, x])];
                 }
             }
             Ok(out)
         }
         3 => {
             let (c, h, w) = (shape[0], shape[1], shape[2]);
-            let mut out = Array3::<i32>::zeros((c, h, w));
+            let mut out = Array3::<f32>::zeros((c, h, w));
             for ch in 0..c {
                 for y in 0..h {
                     for x in 0..w {
-                        out[[ch, y, x]] = label[ndarray::IxDyn(&[ch, y, x])] as i32;
+                        out[[ch, y, x]] = label[ndarray::IxDyn(&[ch, y, x])];
                     }
                 }
             }
@@ -392,11 +516,16 @@ fn load_label_stack(label_file: &Path) -> Result<Array3<i32>> {
     }
 }
 
-fn label_stack_to_mask_and_target(label: Array3<i32>) -> Result<(Array2<i32>, Array3<f32>)> {
-    let flow = dynamics::labels_to_flows(&[label], false, None)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| CellposeError::Compute("labels_to_flows returned no flows".into()))?;
+fn label_stack_to_mask_and_target(label: Array3<f32>) -> Result<(Array2<i32>, Array3<f32>)> {
+    let flow = if label.dim().0 == 1 {
+        let label_i32 = label.mapv(|v| v as i32);
+        dynamics::labels_to_flows(&[label_i32], false, None)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| CellposeError::Compute("labels_to_flows returned no flows".into()))?
+    } else {
+        label
+    };
 
     let channels = flow.dim().0;
     if channels < 4 {
@@ -418,9 +547,9 @@ fn load_training_pair(
     image_file: &Path,
     label_file: &Path,
     config: &TrainConfig,
-) -> Result<(Array3<f32>, Array2<i32>, Array3<f32>)> {
+) -> Result<(ArrayD<f32>, Array2<i32>, Array3<f32>)> {
     let image = io::imread(image_file)?;
-    let img = image_to_train_channels(&image, config)?;
+    let img = reshape_norm(&image, config)?;
     let (mask, target) = label_stack_to_mask_and_target(load_label_stack(label_file)?)?;
     Ok((img, mask, target))
 }
@@ -523,8 +652,8 @@ fn source_item(
     source: &TrainSource<'_>,
     idx: usize,
     config: &TrainConfig,
-    cached_images: Option<&[Array3<f32>]>,
-) -> Result<(Array3<f32>, Array3<f32>)> {
+    cached_images: Option<&[ArrayD<f32>]>,
+) -> Result<(ArrayD<f32>, Array3<f32>)> {
     match source {
         TrainSource::Loaded { flows, .. } => {
             let img = cached_images
@@ -545,8 +674,10 @@ fn source_item(
             label_files,
             ..
         } => {
+            let mut file_config = config.clone();
+            file_config.channel_axis = None;
             let (img, _mask, target) =
-                load_training_pair(&image_files[idx], &label_files[idx], config)?;
+                load_training_pair(&image_files[idx], &label_files[idx], &file_config)?;
             Ok((img, target))
         }
     }
@@ -555,17 +686,34 @@ fn source_item(
 fn prepare_file_source(
     image_files: &[PathBuf],
     label_files: Option<&[PathBuf]>,
-    min_train_masks: usize,
+    config: &TrainConfig,
+    min_masks: usize,
 ) -> Result<TrainSource<'static>> {
-    let label_files = match label_files {
-        Some(files) => files.to_vec(),
-        None => {
-            let mut files: Vec<PathBuf> = image_files
-                .iter()
-                .map(|f| label_file_for_image(f))
-                .collect();
-            files.retain(|f| f.exists());
-            files
+    let label_files = if config.compute_flows {
+        image_files
+            .iter()
+            .enumerate()
+            .map(|(i, image_file)| {
+                compute_flow_file_for_image(
+                    image_file,
+                    label_files
+                        .and_then(|files| files.get(i))
+                        .map(PathBuf::as_path),
+                    &config.mask_filter,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        match label_files {
+            Some(files) => files.to_vec(),
+            None => {
+                let mut files: Vec<PathBuf> = image_files
+                    .iter()
+                    .map(|f| label_file_for_image(f))
+                    .collect();
+                files.retain(|f| f.exists());
+                files
+            }
         }
     };
 
@@ -582,20 +730,27 @@ fn prepare_file_source(
     for (source_idx, (image_file, label_file)) in
         image_files.iter().zip(label_files.iter()).enumerate()
     {
-        let (mask, _target) = label_stack_to_mask_and_target(load_label_stack(label_file)?)?;
-        let nmasks = *mask.iter().max().unwrap_or(&0) as usize;
-        if nmasks < min_train_masks {
+        let mut label_file = label_file.clone();
+        let mut label = load_label_stack(&label_file)?;
+        if config.load_files && label.dim().0 == 1 {
+            label_file =
+                compute_flow_file_for_image(image_file, Some(&label_file), &config.mask_filter)?;
+            label = load_label_stack(&label_file)?;
+        }
+        let (mask, _target) = label_stack_to_mask_and_target(label)?;
+        let nmasks = count_masks(&mask);
+        if nmasks < min_masks {
             log::warn!(
                 "Skipping {} ({} masks < {})",
                 image_file.display(),
                 nmasks,
-                min_train_masks
+                min_masks
             );
             continue;
         }
         kept_images.push(image_file.clone());
-        kept_labels.push(label_file.clone());
-        diams.push(utils::diameters(&mask).max(5.0));
+        kept_labels.push(label_file);
+        diams.push(utils::diameter(&mask).max(5.0));
         kept_source_indices.push(source_idx);
     }
 
@@ -645,28 +800,10 @@ pub fn load_train_data(
         let img = io::imread(img_path)?;
         let mask_raw = io::imread(&mask_path)?;
 
-        // Convert mask to Array2<i32>
-        let mask_shape = mask_raw.shape();
-        let (mh, mw) = if mask_shape.len() == 2 {
-            (mask_shape[0], mask_shape[1])
-        } else if mask_shape.len() == 3 {
-            (mask_shape[0], mask_shape[1])
-        } else {
-            continue;
-        };
-        let mut mask = Array2::<i32>::zeros((mh, mw));
-        for y in 0..mh {
-            for x in 0..mw {
-                mask[[y, x]] = if mask_shape.len() == 2 {
-                    mask_raw[ndarray::IxDyn(&[y, x])] as i32
-                } else {
-                    mask_raw[ndarray::IxDyn(&[y, x, 0])] as i32
-                };
-            }
-        }
+        let mask = first_mask_plane(&mask_raw)?;
 
         // Count masks, filter by minimum
-        let n_masks = *mask.iter().max().unwrap_or(&0) as usize;
+        let n_masks = count_masks(&mask);
         if n_masks < min_train_masks {
             log::info!(
                 "Skipping {} ({} masks < {})",
@@ -680,7 +817,7 @@ pub fn load_train_data(
         // Compute flows using the faithful dynamics helper, then adapt from
         // Python's [mask, cellprob, dY, dX] stack to the training target.
         let flow = masks_to_train_target(&mask)?;
-        let diam = utils::diameters(&mask).max(5.0);
+        let diam = utils::diameter(&mask).max(5.0);
 
         log::info!(
             "Loaded {} ({} masks, diam={:.1})",
@@ -713,6 +850,45 @@ fn find_mask_file(dir: &Path, stem: &str, mask_filter: &str) -> Option<PathBuf> 
     candidates.into_iter().find(|p| p.exists())
 }
 
+fn first_mask_plane(mask_raw: &ArrayD<f32>) -> Result<Array2<i32>> {
+    let shape = mask_raw.shape();
+    match shape.len() {
+        2 => {
+            let (h, w) = (shape[0], shape[1]);
+            let mut mask = Array2::<i32>::zeros((h, w));
+            for y in 0..h {
+                for x in 0..w {
+                    mask[[y, x]] = mask_raw[ndarray::IxDyn(&[y, x])] as i32;
+                }
+            }
+            Ok(mask)
+        }
+        3 => {
+            let channel_first = shape[0] <= 4 && shape[1] > 4 && shape[2] > 4;
+            let (h, w) = if channel_first {
+                (shape[1], shape[2])
+            } else {
+                (shape[0], shape[1])
+            };
+            let mut mask = Array2::<i32>::zeros((h, w));
+            for y in 0..h {
+                for x in 0..w {
+                    mask[[y, x]] = if channel_first {
+                        mask_raw[ndarray::IxDyn(&[0, y, x])] as i32
+                    } else {
+                        mask_raw[ndarray::IxDyn(&[y, x, 0])] as i32
+                    };
+                }
+            }
+            Ok(mask)
+        }
+        _ => Err(CellposeError::Shape(format!(
+            "mask image has unsupported shape {:?}",
+            shape
+        ))),
+    }
+}
+
 /// Run the training loop.
 ///
 /// Fine-tunes a pretrained model on the provided training data.
@@ -740,7 +916,7 @@ pub fn train_seg(
         if let (Some(images), Some(labels), Some(flows)) = (test_images, test_labels, test_flows) {
             let diams: Vec<f64> = labels
                 .iter()
-                .map(|label| utils::diameters(label).max(5.0))
+                .map(|label| utils::diameter(label).max(5.0))
                 .collect();
             Some(TrainSource::OwnedLoaded {
                 images: images.to_vec(),
@@ -774,8 +950,12 @@ pub fn train_seg_from_files(
 ) -> Result<TrainSegResult> {
     let mut config = config.clone();
     let train_source = if config.load_files {
-        let file_source =
-            prepare_file_source(train_files, train_labels_files, config.min_train_masks)?;
+        let file_source = prepare_file_source(
+            train_files,
+            train_labels_files,
+            &config,
+            config.min_train_masks,
+        )?;
         config.train_probs = filter_probs(
             &config.train_probs,
             file_source.source_indices(),
@@ -796,7 +976,7 @@ pub fn train_seg_from_files(
         for (image_file, label_file) in image_files.iter().zip(label_files.iter()) {
             let image = io::imread(image_file)?;
             let (mask, target) = label_stack_to_mask_and_target(load_label_stack(label_file)?)?;
-            diams.push(utils::diameters(&mask).max(5.0));
+            diams.push(utils::diameter(&mask).max(5.0));
             images.push(image);
             labels.push(mask);
             flows.push(target);
@@ -808,8 +988,12 @@ pub fn train_seg_from_files(
             diams,
         }
     } else {
-        let file_source =
-            prepare_file_source(train_files, train_labels_files, config.min_train_masks)?;
+        let file_source = prepare_file_source(
+            train_files,
+            train_labels_files,
+            &config,
+            config.min_train_masks,
+        )?;
         config.train_probs = filter_probs(
             &config.train_probs,
             file_source.source_indices(),
@@ -820,7 +1004,20 @@ pub fn train_seg_from_files(
 
     let test_source = if let Some(test_files) = test_files {
         if config.load_files {
-            let file_source = prepare_file_source(test_files, test_labels_files, 0)?;
+            let file_source = match prepare_file_source(test_files, test_labels_files, &config, 0) {
+                Ok(source) => source,
+                Err(err) => {
+                    log::warn!("test data and labels not same length, not using: {err}");
+                    return train_seg_inner(
+                        model_path,
+                        train_source,
+                        None,
+                        &config,
+                        device,
+                        save_dir,
+                    );
+                }
+            };
             config.test_probs = filter_probs(
                 &config.test_probs,
                 file_source.source_indices(),
@@ -841,7 +1038,7 @@ pub fn train_seg_from_files(
             for (image_file, label_file) in image_files.iter().zip(label_files.iter()) {
                 let image = io::imread(image_file)?;
                 let (mask, target) = label_stack_to_mask_and_target(load_label_stack(label_file)?)?;
-                diams.push(utils::diameters(&mask).max(5.0));
+                diams.push(utils::diameter(&mask).max(5.0));
                 images.push(image);
                 labels.push(mask);
                 flows.push(target);
@@ -853,7 +1050,20 @@ pub fn train_seg_from_files(
                 diams,
             })
         } else {
-            let file_source = prepare_file_source(test_files, test_labels_files, 0)?;
+            let file_source = match prepare_file_source(test_files, test_labels_files, &config, 0) {
+                Ok(source) => source,
+                Err(err) => {
+                    log::warn!("test data and labels not same length, not using: {err}");
+                    return train_seg_inner(
+                        model_path,
+                        train_source,
+                        None,
+                        &config,
+                        device,
+                        save_dir,
+                    );
+                }
+            };
             config.test_probs = filter_probs(
                 &config.test_probs,
                 file_source.source_indices(),
@@ -927,36 +1137,16 @@ fn train_seg_inner(
     }
     let train_probs = normalize_probs(config.train_probs.as_deref(), n_train, "train_probs")?;
 
-    // Preprocess in-memory images to channel-first [3, H, W]. File-backed
-    // sources are loaded lazily to match Python's load_files=False path.
-    let train_imgs_3ch = match &train_source {
-        TrainSource::Loaded { images, .. } => Some(
-            images
-                .iter()
-                .map(|img| image_to_train_channels(img, config))
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        TrainSource::OwnedLoaded { images, .. } => Some(
-            images
-                .iter()
-                .map(|img| image_to_train_channels(img, config))
-                .collect::<Result<Vec<_>>>()?,
-        ),
+    // Preprocess in-memory images with Python `_reshape_norm` semantics.
+    // File-backed sources are loaded lazily to match Python's load_files=False path.
+    let train_imgs_norm = match &train_source {
+        TrainSource::Loaded { images, .. } => Some(reshape_norm_list(images, config)?),
+        TrainSource::OwnedLoaded { images, .. } => Some(reshape_norm_list(images, config)?),
         TrainSource::Files { .. } => None,
     };
-    let test_imgs_3ch = match &test_source {
-        Some(TrainSource::Loaded { images, .. }) => Some(
-            images
-                .iter()
-                .map(|img| image_to_train_channels(img, config))
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        Some(TrainSource::OwnedLoaded { images, .. }) => Some(
-            images
-                .iter()
-                .map(|img| image_to_train_channels(img, config))
-                .collect::<Result<Vec<_>>>()?,
-        ),
+    let test_imgs_norm = match &test_source {
+        Some(TrainSource::Loaded { images, .. }) => Some(reshape_norm_list(images, config)?),
+        Some(TrainSource::OwnedLoaded { images, .. }) => Some(reshape_norm_list(images, config)?),
         Some(TrainSource::Files { .. }) | None => None,
     };
 
@@ -986,41 +1176,49 @@ fn train_seg_inner(
         let train_epoch_indices = epoch_indices(n_train, nimg_per_epoch, &train_probs, &mut rng);
 
         for inds in train_epoch_indices.chunks(config.batch_size) {
-            let mut img_vec = Vec::new();
-            let mut lbl_vec = Vec::new();
-            let mut img_shape = None;
-            let mut lbl_shape = None;
+            let mut imgs = Vec::new();
+            let mut lbls = Vec::new();
+            let mut rescale = Vec::new();
 
             for &idx in inds {
                 // Python uses diam / diam_mean when rescale is enabled.
                 let train_diam = train_source.diam(idx);
-                let rescale = if config.rescale && train_diam > 0.0 && diam_mean > 0.0 {
+                let rsc = if config.rescale && train_diam > 0.0 && diam_mean > 0.0 {
                     train_diam / diam_mean as f64
                 } else {
                     1.0
                 };
 
                 let (img, target) =
-                    source_item(&train_source, idx, config, train_imgs_3ch.as_deref())?;
-                let (aug_img, aug_lbl) = transforms::random_rotate_and_resize(
-                    &img,
-                    &target,
-                    config.crop_size,
-                    config.scale_range,
-                    rescale as f32,
-                );
-
-                let (nc, ch, cw) = aug_img.dim();
-                let (lc, lh, lw) = aug_lbl.dim();
-                img_shape = Some((nc, ch, cw));
-                lbl_shape = Some((lc, lh, lw));
-                img_vec.extend(aug_img.iter().cloned());
-                lbl_vec.extend(aug_lbl.iter().cloned());
+                    source_item(&train_source, idx, config, train_imgs_norm.as_deref())?;
+                imgs.push(img);
+                lbls.push(target.into_dyn());
+                rescale.push(rsc as f32);
             }
 
             let batch = inds.len();
-            let (nc, ch, cw) = img_shape.expect("non-empty batch");
-            let (lc, lh, lw) = lbl_shape.expect("non-empty batch");
+            let aug_params = transforms::RandomRotateAndResizeParams {
+                scale_range: Some(config.scale_range),
+                xy: (config.bsize, config.bsize),
+                rescale: Some(rescale),
+                ..Default::default()
+            };
+            let (imgi, lbl, _) =
+                transforms::random_rotate_and_resize(&imgs, Some(&lbls), &aug_params, &mut rng)?;
+            let lbl = lbl.ok_or_else(|| {
+                CellposeError::Compute("random_rotate_and_resize returned no labels".into())
+            })?;
+            let img_shape = imgi.shape();
+            let lbl_shape = lbl.shape();
+            if img_shape.len() != 4 || lbl_shape.len() != 4 {
+                return Err(CellposeError::Shape(
+                    "2D training augmentation must return [batch, channels, y, x]".into(),
+                ));
+            }
+            let (nc, ch, cw) = (img_shape[1], img_shape[2], img_shape[3]);
+            let (lc, lh, lw) = (lbl_shape[1], lbl_shape[2], lbl_shape[3]);
+            let img_vec: Vec<f32> = imgi.iter().copied().collect();
+            let lbl_vec: Vec<f32> = lbl.iter().copied().collect();
             let img_tensor = Tensor::from_vec(img_vec, (batch, nc, ch, cw), &candle_device)
                 .map_err(|e| CellposeError::Model(e.to_string()))?;
             let lbl_tensor = Tensor::from_vec(lbl_vec, (batch, lc, lh, lw), &candle_device)
@@ -1066,7 +1264,7 @@ fn train_seg_inner(
         train_losses[epoch] = avg_loss;
 
         // Evaluate on test set periodically
-        if epoch == 5 || epoch % 10 == 0 || epoch == config.n_epochs - 1 {
+        if should_eval_test_epoch(epoch) {
             let test_info = if let Some(test_source) = &test_source {
                 let n_test = test_source.len();
                 if n_test == 0 {
@@ -1084,29 +1282,57 @@ fn train_seg_inner(
                     let test_indices =
                         epoch_indices(n_test, nimg_test_per_epoch, &test_probs, &mut rng);
                     let mut test_loss = 0.0;
-                    for &i in &test_indices {
-                        let (img3, target) =
-                            source_item(test_source, i, config, test_imgs_3ch.as_deref())?;
-                        let test_diam = test_source.diam(i);
-                        let rescale = if config.rescale && test_diam > 0.0 && diam_mean > 0.0 {
-                            test_diam / diam_mean as f64
-                        } else {
-                            1.0
+                    for inds in test_indices.chunks(config.batch_size) {
+                        let mut imgs = Vec::new();
+                        let mut lbls = Vec::new();
+                        let mut rescale = Vec::new();
+
+                        for &i in inds {
+                            let (img3, target) =
+                                source_item(test_source, i, config, test_imgs_norm.as_deref())?;
+                            let test_diam = test_source.diam(i);
+                            let rsc = if config.rescale && test_diam > 0.0 && diam_mean > 0.0 {
+                                test_diam / diam_mean as f64
+                            } else {
+                                1.0
+                            };
+                            imgs.push(img3);
+                            lbls.push(target.into_dyn());
+                            rescale.push(rsc as f32);
+                        }
+
+                        let batch = inds.len();
+                        let aug_params = transforms::RandomRotateAndResizeParams {
+                            scale_range: Some(config.scale_range),
+                            xy: (config.bsize, config.bsize),
+                            rescale: Some(rescale),
+                            ..Default::default()
                         };
-                        let (aug_img, aug_lbl) = transforms::random_rotate_and_resize(
-                            &img3,
-                            &target,
-                            config.crop_size,
-                            config.scale_range,
-                            rescale as f32,
-                        );
-                        let iv: Vec<f32> = aug_img.iter().cloned().collect();
-                        let lv: Vec<f32> = aug_lbl.iter().cloned().collect();
-                        let (nc, ch, cw) = aug_img.dim();
-                        let it = Tensor::from_vec(iv, (1, nc, ch, cw), &candle_device)
+                        let (imgi, lbl, _) = transforms::random_rotate_and_resize(
+                            &imgs,
+                            Some(&lbls),
+                            &aug_params,
+                            &mut rng,
+                        )?;
+                        let lbl = lbl.ok_or_else(|| {
+                            CellposeError::Compute(
+                                "random_rotate_and_resize returned no labels".into(),
+                            )
+                        })?;
+                        let img_shape = imgi.shape();
+                        let lbl_shape = lbl.shape();
+                        if img_shape.len() != 4 || lbl_shape.len() != 4 {
+                            return Err(CellposeError::Shape(
+                                "2D test augmentation must return [batch, channels, y, x]".into(),
+                            ));
+                        }
+                        let (nc, ch, cw) = (img_shape[1], img_shape[2], img_shape[3]);
+                        let (lc, lh, lw) = (lbl_shape[1], lbl_shape[2], lbl_shape[3]);
+                        let img_vec: Vec<f32> = imgi.iter().copied().collect();
+                        let lbl_vec: Vec<f32> = lbl.iter().copied().collect();
+                        let it = Tensor::from_vec(img_vec, (batch, nc, ch, cw), &candle_device)
                             .map_err(|e| CellposeError::Model(e.to_string()))?;
-                        let (lc, lh, lw) = aug_lbl.dim();
-                        let lt = Tensor::from_vec(lv, (1, lc, lh, lw), &candle_device)
+                        let lt = Tensor::from_vec(lbl_vec, (batch, lc, lh, lw), &candle_device)
                             .map_err(|e| CellposeError::Model(e.to_string()))?;
                         let (pred, _) = net
                             .forward(&it)
@@ -1127,7 +1353,7 @@ fn train_seg_inner(
                         let lv: f32 = l
                             .to_scalar()
                             .map_err(|e| CellposeError::Model(e.to_string()))?;
-                        test_loss += lv as f64;
+                        test_loss += lv as f64 * batch as f64;
                     }
                     let avg_test = test_loss / test_indices.len() as f64;
                     if avg_test < best_test_loss {
@@ -1189,9 +1415,13 @@ fn shuffle_indices(indices: &mut [usize], rng: &mut impl Rng) {
 #[cfg(test)]
 mod tests {
     use super::{
-        filter_probs, label_stack_to_mask_and_target, lr_schedule, shuffle_indices, TrainSegResult,
+        compute_flow_file_for_image, count_masks, filter_probs, first_mask_plane,
+        label_stack_to_mask_and_target, load_label_stack, lr_schedule, prepare_file_source,
+        reshape_norm, reshape_norm_list, should_eval_test_epoch, shuffle_indices, source_item,
+        TrainConfig, TrainSegResult, TrainSource,
     };
-    use ndarray::Array3;
+    use crate::io;
+    use ndarray::{Array2, Array3, ArrayD};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
     use std::path::PathBuf;
@@ -1216,6 +1446,21 @@ mod tests {
     }
 
     #[test]
+    fn test_eval_epoch_schedule_matches_python_logging_condition() {
+        assert!(should_eval_test_epoch(0));
+        assert!(should_eval_test_epoch(5));
+        assert!(should_eval_test_epoch(10));
+        assert!(!should_eval_test_epoch(1));
+        assert!(!should_eval_test_epoch(9));
+        assert!(!should_eval_test_epoch(99));
+    }
+
+    #[test]
+    fn train_config_uses_python_bsize_name_and_default() {
+        assert_eq!(TrainConfig::default().bsize, 256);
+    }
+
+    #[test]
     fn epoch_shuffle_is_seeded_by_epoch() {
         let mut first = vec![0, 1, 2, 3, 4, 5];
         let mut second = first.clone();
@@ -1228,12 +1473,12 @@ mod tests {
 
     #[test]
     fn label_stack_preserves_class_channels_after_mask_channel() {
-        let mut label = Array3::<i32>::zeros((5, 2, 2));
-        label[[0, 0, 0]] = 7;
-        label[[1, 0, 0]] = 2;
-        label[[2, 0, 0]] = 1;
-        label[[3, 0, 0]] = -3;
-        label[[4, 0, 0]] = 4;
+        let mut label = Array3::<f32>::zeros((5, 2, 2));
+        label[[0, 0, 0]] = 7.0;
+        label[[1, 0, 0]] = 2.0;
+        label[[2, 0, 0]] = 1.0;
+        label[[3, 0, 0]] = -3.0;
+        label[[4, 0, 0]] = 4.0;
 
         let (mask, target) = label_stack_to_mask_and_target(label).unwrap();
 
@@ -1246,11 +1491,337 @@ mod tests {
     }
 
     #[test]
+    fn compute_flows_writes_python_flow_label_file() {
+        let dir =
+            std::env::temp_dir().join(format!("cellpose_rs_compute_flows_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_file = dir.join("img.tif");
+        let mask_file = dir.join("img_masks.tif");
+        let image = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 1.0f32);
+        let mut mask = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 0.0f32);
+        for y in 1..5 {
+            for x in 1..5 {
+                mask[ndarray::IxDyn(&[y, x])] = 1.0;
+            }
+        }
+        io::imsave(&image_file, &image).unwrap();
+        io::imsave(&mask_file, &mask).unwrap();
+
+        let flow_file =
+            compute_flow_file_for_image(&image_file, Some(&mask_file), "_masks").unwrap();
+        assert_eq!(flow_file, dir.join("img_flows.tif"));
+        assert!(flow_file.exists());
+        let (loaded_mask, target) =
+            label_stack_to_mask_and_target(load_label_stack(&flow_file).unwrap()).unwrap();
+        assert_eq!(loaded_mask[[2, 2]], 1);
+        assert_eq!(target.dim().0, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_flows_keeps_file_list_flow_names_aligned_when_some_exist() {
+        let dir = std::env::temp_dir().join(format!(
+            "cellpose_rs_compute_flows_align_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img0 = dir.join("img0.tif");
+        let img1 = dir.join("img1.tif");
+        let mask0 = dir.join("img0_masks.tif");
+        let mask1 = dir.join("img1_masks.tif");
+        let image = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 1.0f32);
+        io::imsave(&img0, &image).unwrap();
+        io::imsave(&img1, &image).unwrap();
+
+        let mut mask0_data = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 0.0f32);
+        let mut mask1_data = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 0.0f32);
+        mask0_data[ndarray::IxDyn(&[1, 1])] = 1.0;
+        mask1_data[ndarray::IxDyn(&[4, 4])] = 1.0;
+        io::imsave(&mask0, &mask0_data).unwrap();
+        io::imsave(&mask1, &mask1_data).unwrap();
+
+        // Simulate a Python file_list run where only the second derived flow
+        // file already exists. The recomputation path must still write each
+        // image's own *_flows.tif instead of compacting existing paths.
+        compute_flow_file_for_image(&img1, Some(&mask1), "_masks").unwrap();
+
+        let config = TrainConfig {
+            compute_flows: true,
+            min_train_masks: 0,
+            ..Default::default()
+        };
+        let source = prepare_file_source(&[img0.clone(), img1.clone()], None, &config, 0).unwrap();
+        let TrainSource::Files { label_files, .. } = source else {
+            unreachable!()
+        };
+        assert_eq!(
+            label_files,
+            vec![dir.join("img0_flows.tif"), dir.join("img1_flows.tif")]
+        );
+
+        let (mask0_loaded, _) =
+            label_stack_to_mask_and_target(load_label_stack(&label_files[0]).unwrap()).unwrap();
+        let (mask1_loaded, _) =
+            label_stack_to_mask_and_target(load_label_stack(&label_files[1]).unwrap()).unwrap();
+        assert_eq!(mask0_loaded[[1, 1]], 1);
+        assert_eq!(mask0_loaded[[4, 4]], 0);
+        assert_eq!(mask1_loaded[[1, 1]], 0);
+        assert_eq!(mask1_loaded[[4, 4]], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_files_writes_flows_from_mask_labels_like_python_process_train_test() {
+        let dir = std::env::temp_dir().join(format!(
+            "cellpose_rs_load_files_flow_side_effect_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let image_file = dir.join("img.tif");
+        let mask_file = dir.join("img_masks.tif");
+        let image = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 1.0f32);
+        let mut mask = ArrayD::from_elem(ndarray::IxDyn(&[6, 6]), 0.0f32);
+        mask[ndarray::IxDyn(&[2, 2])] = 1.0;
+        io::imsave(&image_file, &image).unwrap();
+        io::imsave(&mask_file, &mask).unwrap();
+
+        let config = TrainConfig {
+            load_files: true,
+            compute_flows: false,
+            min_train_masks: 0,
+            ..Default::default()
+        };
+        let source = prepare_file_source(
+            &[image_file.clone()],
+            Some(&[mask_file.clone()]),
+            &config,
+            0,
+        )
+        .unwrap();
+        let TrainSource::Files { label_files, .. } = source else {
+            unreachable!()
+        };
+
+        assert_eq!(label_files, vec![dir.join("img_flows.tif")]);
+        assert!(dir.join("img_flows.tif").exists());
+        assert!(mask_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_masks_matches_python_diameter_label_count_not_max_label_id() {
+        let mut masks = Array2::<i32>::zeros((3, 3));
+        masks[[1, 1]] = 10;
+
+        assert_eq!(count_masks(&masks), 1);
+    }
+
+    #[test]
+    fn first_mask_plane_reads_channel_first_cellpose_stack_like_python() {
+        let mut raw = ArrayD::from_elem(ndarray::IxDyn(&[4, 6, 7]), 0.0f32);
+        raw[ndarray::IxDyn(&[0, 2, 3])] = 11.0;
+        raw[ndarray::IxDyn(&[1, 2, 3])] = 99.0;
+
+        let mask = first_mask_plane(&raw).unwrap();
+
+        assert_eq!(mask.shape(), &[6, 7]);
+        assert_eq!(mask[[2, 3]], 11);
+    }
+
+    #[test]
+    fn first_mask_plane_preserves_channel_last_rgb_mask_behavior() {
+        let mut raw = ArrayD::from_elem(ndarray::IxDyn(&[6, 7, 3]), 0.0f32);
+        raw[ndarray::IxDyn(&[2, 3, 0])] = 11.0;
+        raw[ndarray::IxDyn(&[2, 3, 1])] = 99.0;
+
+        let mask = first_mask_plane(&raw).unwrap();
+
+        assert_eq!(mask.shape(), &[6, 7]);
+        assert_eq!(mask[[2, 3]], 11);
+    }
+
+    #[test]
+    fn reshape_norm_uses_smallest_axis_as_channel_axis_like_python() {
+        let mut image = ArrayD::from_elem(ndarray::IxDyn(&[2, 4, 5]), 0.0f32);
+        image[ndarray::IxDyn(&[0, 1, 2])] = 7.0;
+        image[ndarray::IxDyn(&[1, 3, 4])] = 11.0;
+        let config = TrainConfig {
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let reshaped = reshape_norm(&image, &config).unwrap();
+
+        assert_eq!(reshaped.shape(), &[3, 4, 5]);
+        assert_eq!(reshaped[ndarray::IxDyn(&[0, 1, 2])], 7.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[1, 3, 4])], 11.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[2, 3, 4])], 0.0);
+    }
+
+    #[test]
+    fn reshape_norm_honors_explicit_channel_axis() {
+        let mut image = ArrayD::from_elem(ndarray::IxDyn(&[4, 5, 2]), 0.0f32);
+        image[ndarray::IxDyn(&[1, 2, 0])] = 7.0;
+        image[ndarray::IxDyn(&[3, 4, 1])] = 11.0;
+        let config = TrainConfig {
+            channel_axis: Some(2),
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let reshaped = reshape_norm(&image, &config).unwrap();
+
+        assert_eq!(reshaped.shape(), &[3, 4, 5]);
+        assert_eq!(reshaped[ndarray::IxDyn(&[0, 1, 2])], 7.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[1, 3, 4])], 11.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[2, 3, 4])], 0.0);
+    }
+
+    #[test]
+    fn reshape_norm_preserves_already_channel_first_three_channel_data() {
+        let mut image = ArrayD::from_elem(ndarray::IxDyn(&[3, 2, 5]), 0.0f32);
+        image[ndarray::IxDyn(&[0, 1, 4])] = 7.0;
+        image[ndarray::IxDyn(&[1, 0, 3])] = 11.0;
+        image[ndarray::IxDyn(&[2, 1, 2])] = 13.0;
+        let config = TrainConfig {
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let reshaped = reshape_norm(&image, &config).unwrap();
+
+        assert_eq!(reshaped.shape(), &[3, 2, 5]);
+        assert_eq!(reshaped[ndarray::IxDyn(&[0, 1, 4])], 7.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[1, 0, 3])], 11.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[2, 1, 2])], 13.0);
+    }
+
+    #[test]
+    fn reshape_norm_ignores_channel_axis_for_already_three_channel_data_like_python() {
+        let mut image = ArrayD::from_elem(ndarray::IxDyn(&[3, 2, 5]), 0.0f32);
+        image[ndarray::IxDyn(&[0, 1, 4])] = 7.0;
+        image[ndarray::IxDyn(&[1, 0, 3])] = 11.0;
+        image[ndarray::IxDyn(&[2, 1, 2])] = 13.0;
+        let config = TrainConfig {
+            channel_axis: Some(2),
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let reshaped = reshape_norm(&image, &config).unwrap();
+
+        assert_eq!(reshaped.shape(), &[3, 2, 5]);
+        assert_eq!(reshaped[ndarray::IxDyn(&[0, 1, 4])], 7.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[1, 0, 3])], 11.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[2, 1, 2])], 13.0);
+    }
+
+    #[test]
+    fn reshape_norm_list_uses_python_list_level_skip_condition() {
+        let mut channel_first = ArrayD::from_elem(ndarray::IxDyn(&[3, 2, 5]), 0.0f32);
+        channel_first[ndarray::IxDyn(&[0, 1, 1])] = 7.0;
+        channel_first[ndarray::IxDyn(&[2, 0, 2])] = 11.0;
+        let grayscale = ArrayD::from_elem(ndarray::IxDyn(&[4, 5]), 0.0f32);
+        let config = TrainConfig {
+            channel_axis: Some(2),
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let reshaped = reshape_norm_list(&[channel_first, grayscale], &config).unwrap();
+
+        // Python enters the reshape loop because not all list entries are
+        // already [3, ...], so explicit channel_axis=2 is applied to this item.
+        assert_eq!(reshaped[0].shape(), &[3, 3, 2]);
+        assert_eq!(reshaped[0][ndarray::IxDyn(&[1, 0, 1])], 7.0);
+        assert_eq!(reshaped[0][ndarray::IxDyn(&[2, 2, 0])], 11.0);
+        assert_eq!(reshaped[1].shape(), &[3, 4, 5]);
+    }
+
+    #[test]
+    fn file_backed_get_batch_ignores_channel_axis_like_python() {
+        let dir = std::env::temp_dir().join(format!(
+            "cellpose_rs_file_batch_channel_axis_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let image_file = dir.join("img.tif");
+        let label_file = dir.join("img_flows.tif");
+        let mut image = ArrayD::from_elem(ndarray::IxDyn(&[2, 4, 5]), 0.0f32);
+        image[ndarray::IxDyn(&[0, 1, 2])] = 7.0;
+        image[ndarray::IxDyn(&[1, 3, 4])] = 11.0;
+        let mut label = ArrayD::from_elem(ndarray::IxDyn(&[4, 4, 5]), 0.0f32);
+        label[ndarray::IxDyn(&[0, 1, 2])] = 1.0;
+        label[ndarray::IxDyn(&[1, 1, 2])] = 1.0;
+        io::imsave(&image_file, &image).unwrap();
+        io::imsave(&label_file, &label).unwrap();
+
+        let source = TrainSource::Files {
+            image_files: vec![image_file],
+            label_files: vec![label_file],
+            diams: vec![5.0],
+            source_indices: vec![0],
+        };
+        let config = TrainConfig {
+            load_files: false,
+            channel_axis: Some(2),
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let (img, target) = source_item(&source, 0, &config, None).unwrap();
+
+        assert_eq!(img.shape(), &[3, 4, 5]);
+        assert_eq!(img[ndarray::IxDyn(&[0, 1, 2])], 7.0);
+        assert_eq!(img[ndarray::IxDyn(&[1, 3, 4])], 11.0);
+        assert_eq!(target.shape(), &[3, 4, 5]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reshape_norm_singleton_channel_3d_matches_python_extra_axis() {
+        let mut image = ArrayD::from_elem(ndarray::IxDyn(&[1, 4, 5]), 0.0f32);
+        image[ndarray::IxDyn(&[0, 2, 3])] = 13.0;
+        let config = TrainConfig {
+            normalize_params: None,
+            ..Default::default()
+        };
+
+        let reshaped = reshape_norm(&image, &config).unwrap();
+
+        assert_eq!(reshaped.shape(), &[3, 1, 4, 5]);
+        assert_eq!(reshaped[ndarray::IxDyn(&[0, 0, 2, 3])], 13.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[1, 0, 2, 3])], 0.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[2, 0, 2, 3])], 0.0);
+    }
+
+    #[test]
     fn file_list_probability_filter_tracks_kept_source_indices() {
         let probs = Some(vec![0.2, 0.3, 0.5]);
         let filtered = filter_probs(&probs, Some(&[0, 2]), "train_probs").unwrap();
 
         assert_eq!(filtered, Some(vec![0.2, 0.5]));
+    }
+
+    #[test]
+    fn file_list_probability_filter_rejects_short_probability_vectors() {
+        let probs = Some(vec![0.2]);
+        let err = filter_probs(&probs, Some(&[0, 2]), "train_probs").unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("train_probs length 1 does not cover original file-list indices"));
     }
 
     #[test]

@@ -144,6 +144,56 @@ pub fn run_net(
     run_net_with_progress(net, imgi, batch_size, augment, tile_overlap, bsize, None)
 }
 
+/// Python-compatible `run_net(..., rsz=...)` entry point.
+///
+/// Python accepts `rsz=None`, a scalar resize factor, or a two-element
+/// `(y_scale, x_scale)` value and performs that resize inside `run_net` before
+/// padding/tiling. The existing `run_net` wrapper is kept for callers that
+/// already resized their input.
+pub fn run_net_with_resize(
+    net: &Transformer,
+    imgi: &Array4<f32>,
+    batch_size: usize,
+    augment: bool,
+    tile_overlap: f64,
+    bsize: usize,
+    rsz: Option<[f32; 2]>,
+) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    run_net_with_resize_and_progress(
+        net,
+        imgi,
+        batch_size,
+        augment,
+        tile_overlap,
+        bsize,
+        rsz,
+        None,
+    )
+}
+
+/// Like Python `run_net(..., rsz=...)`, with an optional progress callback.
+pub fn run_net_with_resize_and_progress(
+    net: &Transformer,
+    imgi: &Array4<f32>,
+    batch_size: usize,
+    augment: bool,
+    tile_overlap: f64,
+    bsize: usize,
+    rsz: Option<[f32; 2]>,
+    progress: Option<&ProgressFn>,
+) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    let imgi = resize_run_net_input(imgi, rsz);
+    run_net_with_progress(
+        net,
+        &imgi,
+        batch_size,
+        augment,
+        tile_overlap,
+        bsize,
+        progress,
+    )
+}
+
 /// Like `run_net`, but with an optional progress callback.
 /// The callback receives (tiles_completed_so_far, total_tiles_across_all_slices).
 pub fn run_net_with_progress(
@@ -158,13 +208,12 @@ pub fn run_net_with_progress(
     let (lz, ly, lx, nchan) = imgi.dim();
     let nout = net.config.nout;
     let device = net.device();
+    let (ypad1, ypad2, xpad1, xpad2) = transforms::get_pad_yx(ly, lx, 16, 1, Some([bsize, bsize]));
 
     // Pre-compute total tile count for progress reporting
     let total_tiles = {
         let sample = imgi.slice(s![0, .., .., ..]).to_owned();
         let (sample_ly, sample_lx, sample_nchan) = sample.dim();
-        let (ypad1, ypad2, xpad1, xpad2) =
-            transforms::get_pad_yx(sample_ly, sample_lx, 16, 1, Some([bsize, bsize]));
         let mut sample_padded = ndarray::Array3::<f32>::zeros((
             sample_nchan,
             sample_ly + ypad1 + ypad2,
@@ -186,46 +235,54 @@ pub fn run_net_with_progress(
     let mut yf = Array4::<f32>::zeros((lz, ly, lx, nout));
     let styles = ndarray::Array2::<f32>::zeros((lz, 256));
 
-    for z in 0..lz {
-        let img_slice = imgi.slice(s![z, .., .., ..]).to_owned(); // (Ly, Lx, nchan)
-        let (ypad1, _ypad2, xpad1, _xpad2) =
-            transforms::get_pad_yx(ly, lx, 16, 1, Some([bsize, bsize]));
-        let padded_ly = ly + ypad1 + _ypad2;
-        let padded_lx = lx + xpad1 + _xpad2;
-        let mut img_padded = ndarray::Array3::<f32>::zeros((nchan, padded_ly, padded_lx));
-        for yi in 0..ly {
-            for xi in 0..lx {
-                for c in 0..nchan {
-                    img_padded[[c, ypad1 + yi, xpad1 + xi]] = img_slice[[yi, xi, c]];
+    let padded_ly = ly + ypad1 + ypad2;
+    let padded_lx = lx + xpad1 + xpad2;
+    let sample_padded = ndarray::Array3::<f32>::zeros((nchan, padded_ly, padded_lx));
+    let sample_tiles = transforms::make_tiles(&sample_padded, bsize, augment, tile_overlap);
+    let (ny, nx, _, tile_h, tile_w) = sample_tiles.img.dim();
+    let ntiles = ny * nx;
+    let nimgs = run_net_images_per_iteration(batch_size, ntiles);
+
+    for z_start in (0..lz).step_by(nimgs) {
+        let z_end = (z_start + nimgs).min(lz);
+        let nz = z_end - z_start;
+        let mut all_tiles = ndarray::Array4::<f32>::zeros((ntiles * nz, nchan, tile_h, tile_w));
+        let mut tilings = Vec::with_capacity(nz);
+
+        for (i, z) in (z_start..z_end).enumerate() {
+            let img_slice = imgi.slice(s![z, .., .., ..]).to_owned(); // (Ly, Lx, nchan)
+            let mut img_padded = ndarray::Array3::<f32>::zeros((nchan, padded_ly, padded_lx));
+            for yi in 0..ly {
+                for xi in 0..lx {
+                    for c in 0..nchan {
+                        img_padded[[c, ypad1 + yi, xpad1 + xi]] = img_slice[[yi, xi, c]];
+                    }
                 }
             }
+
+            let tiles = transforms::make_tiles(&img_padded, bsize, augment, tile_overlap);
+            let flat_tiles = tiles
+                .img
+                .clone()
+                .into_shape_with_order((ntiles, nchan, tile_h, tile_w))
+                .map_err(|e| CellposeError::Shape(e.to_string()))?;
+            all_tiles
+                .slice_mut(s![i * ntiles..(i + 1) * ntiles, .., .., ..])
+                .assign(&flat_tiles);
+            tilings.push(tiles);
         }
 
-        // Create tiles
-        let tiles = transforms::make_tiles(&img_padded, bsize, augment, tile_overlap);
-
-        // Flatten tiles for batching: collect all tiles into (ntiles, nchan, bsize_y, bsize_x)
-        let (ny, nx, nchan, tile_h, tile_w) = tiles.img.dim();
-        let ntiles = ny * nx;
-
-        // Reshape to (ntiles, nchan, tile_h, tile_w) for batching
-        let flat_tiles = tiles
-            .img
-            .clone()
-            .into_shape_with_order((ntiles, nchan, tile_h, tile_w))
-            .map_err(|e| CellposeError::Shape(e.to_string()))?;
-
         // Process tiles in batches
-        let mut tile_outputs = Array4::<f32>::zeros((ntiles, nout, tile_h, tile_w));
-        let mut batch_style = ndarray::Array2::<f32>::zeros((ntiles, 256));
+        let mut tile_outputs = Array4::<f32>::zeros((ntiles * nz, nout, tile_h, tile_w));
+        let mut batch_style = ndarray::Array2::<f32>::zeros((ntiles * nz, 256));
 
         // Pad tiles to bsize if smaller (needed for pos_embed compatibility)
         let needs_pad = tile_h < bsize || tile_w < bsize;
         let pad_h = bsize.max(tile_h);
         let pad_w = bsize.max(tile_w);
 
-        for batch_start in (0..ntiles).step_by(batch_size) {
-            let batch_end = (batch_start + batch_size).min(ntiles);
+        for batch_start in (0..(ntiles * nz)).step_by(batch_size) {
+            let batch_end = (batch_start + batch_size).min(ntiles * nz);
             let batch_n = batch_end - batch_start;
 
             // Detect model dtype from network weights
@@ -237,7 +294,7 @@ pub fn run_net_with_progress(
                 for i in 0..batch_n {
                     padded
                         .slice_mut(s![i, .., ..tile_h, ..tile_w])
-                        .assign(&flat_tiles.slice(s![batch_start + i, .., .., ..]));
+                        .assign(&all_tiles.slice(s![batch_start + i, .., .., ..]));
                 }
                 let vec: Vec<f32> = padded.iter().cloned().collect();
                 let t = Tensor::from_vec(vec, (batch_n, nchan, pad_h, pad_w), device)
@@ -246,7 +303,7 @@ pub fn run_net_with_progress(
                     .map_err(|e| CellposeError::Model(e.to_string()))?;
                 (t, pad_h, pad_w)
             } else {
-                let batch_data = flat_tiles
+                let batch_data = all_tiles
                     .slice(s![batch_start..batch_end, .., .., ..])
                     .to_owned();
                 let vec: Vec<f32> = batch_data.iter().cloned().collect();
@@ -305,26 +362,37 @@ pub fn run_net_with_progress(
             }
         }
 
-        if augment {
-            let mut augmented = tile_outputs
-                .into_shape_with_order((ny, nx, nout, tile_h, tile_w))
-                .map_err(|e| CellposeError::Shape(e.to_string()))?;
-            transforms::unaugment_tiles(&mut augmented);
-            tile_outputs = augmented
-                .into_shape_with_order((ntiles, nout, tile_h, tile_w))
-                .map_err(|e| CellposeError::Shape(e.to_string()))?;
-        }
+        for (i, z) in (z_start..z_end).enumerate() {
+            let tiles = &tilings[i];
+            let mut image_outputs = tile_outputs
+                .slice(s![i * ntiles..(i + 1) * ntiles, .., .., ..])
+                .to_owned();
+            if augment {
+                let mut augmented = image_outputs
+                    .into_shape_with_order((ny, nx, nout, tile_h, tile_w))
+                    .map_err(|e| CellposeError::Shape(e.to_string()))?;
+                transforms::unaugment_tiles(&mut augmented);
+                image_outputs = augmented
+                    .into_shape_with_order((ntiles, nout, tile_h, tile_w))
+                    .map_err(|e| CellposeError::Shape(e.to_string()))?;
+            }
 
-        // Average overlapping tiles back to image size
-        let yf_slice =
-            transforms::average_tiles(&tile_outputs, &tiles.ysub, &tiles.xsub, tiles.ly, tiles.lx);
+            // Average overlapping tiles back to image size
+            let yf_slice = transforms::average_tiles(
+                &image_outputs,
+                &tiles.ysub,
+                &tiles.xsub,
+                tiles.ly,
+                tiles.lx,
+            );
 
-        // Crop back to original image size (remove padding)
-        let cropped = yf_slice.slice(s![.., ypad1..ypad1 + ly, xpad1..xpad1 + lx]);
-        for yi in 0..ly {
-            for xi in 0..lx {
-                for c in 0..nout {
-                    yf[[z, yi, xi, c]] = cropped[[c, yi, xi]];
+            // Crop back to original image size (remove padding)
+            let cropped = yf_slice.slice(s![.., ypad1..ypad1 + ly, xpad1..xpad1 + lx]);
+            for yi in 0..ly {
+                for xi in 0..lx {
+                    for c in 0..nout {
+                        yf[[z, yi, xi, c]] = cropped[[c, yi, xi]];
+                    }
                 }
             }
         }
@@ -335,6 +403,32 @@ pub fn run_net_with_progress(
     }
 
     Ok((yf, styles))
+}
+
+fn run_net_images_per_iteration(batch_size: usize, ntiles: usize) -> usize {
+    (batch_size / ntiles).max(1)
+}
+
+fn resize_run_net_input(imgi: &Array4<f32>, rsz: Option<[f32; 2]>) -> Array4<f32> {
+    let Some([yscale, xscale]) = rsz else {
+        return imgi.clone();
+    };
+    let (lz, ly, lx, nchan) = imgi.dim();
+    let lyr = scaled_run_net_len(ly, yscale);
+    let lxr = scaled_run_net_len(lx, xscale);
+    let mut out = Array4::<f32>::zeros((lz, lyr, lxr, nchan));
+    for z in 0..lz {
+        for c in 0..nchan {
+            let plane = imgi.slice(s![z, .., .., c]).to_owned();
+            let resized = transforms::resize_image_2d(&plane, lyr, lxr);
+            out.slice_mut(s![z, .., .., c]).assign(&resized);
+        }
+    }
+    out
+}
+
+fn scaled_run_net_len(len: usize, scale: f32) -> usize {
+    ((len as f32) * scale).max(1.0) as usize
 }
 
 /// Run 3D inference by processing three orthogonal planes (YX, ZY, ZX).
@@ -371,6 +465,8 @@ pub fn run_3d_with_progress(
     progress: Option<&ProgressFn>,
 ) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
     let (lz, ly, lx, nchan) = imgs.dim();
+    let (flow_y_channel, flow_x_channel, cellprob_channel) =
+        run_3d_plane_output_channels(net.config.nout)?;
 
     // Output: (Lz, Ly, Lx, 4) — channels are [dZ, dY, dX, cellprob]
     let mut yf = Array4::<f32>::zeros((lz, ly, lx, 4));
@@ -384,14 +480,15 @@ pub fn run_3d_with_progress(
         bsize,
         progress,
     )?;
-    // yf_yx is (Lz, Ly, Lx, 3) with channels [dY, dX, cellprob]
-    // Map: dY → channel 1, dX → channel 2, cellprob → channel 3
+    // Python run_3D uses plane output channels 0 and 1 for flows, and -1
+    // for cellprob.
+    // Map YX dY -> channel 1, dX -> channel 2, cellprob -> channel 3.
     for z in 0..lz {
         for yi in 0..ly {
             for xi in 0..lx {
-                yf[[z, yi, xi, 1]] += yf_yx[[z, yi, xi, 0]]; // dY
-                yf[[z, yi, xi, 2]] += yf_yx[[z, yi, xi, 1]]; // dX
-                yf[[z, yi, xi, 3]] += yf_yx[[z, yi, xi, 2]]; // cellprob
+                yf[[z, yi, xi, 1]] += yf_yx[[z, yi, xi, flow_y_channel]]; // dY
+                yf[[z, yi, xi, 2]] += yf_yx[[z, yi, xi, flow_x_channel]]; // dX
+                yf[[z, yi, xi, 3]] += yf_yx[[z, yi, xi, cellprob_channel]]; // cellprob
             }
         }
     }
@@ -415,13 +512,13 @@ pub fn run_3d_with_progress(
         bsize,
         progress,
     )?;
-    // yf_zy is (Ly, Lz, Lx, 3) with channels [dZ, dX, cellprob_zy]
+    // Map ZY first plane-flow channel -> dZ and second -> dX.
     for z in 0..lz {
         for yi in 0..ly {
             for xi in 0..lx {
-                yf[[z, yi, xi, 0]] += yf_zy[[yi, z, xi, 0]]; // dZ
-                yf[[z, yi, xi, 2]] += yf_zy[[yi, z, xi, 1]]; // dX
-                yf[[z, yi, xi, 3]] += yf_zy[[yi, z, xi, 2]]; // cellprob
+                yf[[z, yi, xi, 0]] += yf_zy[[yi, z, xi, flow_y_channel]]; // dZ
+                yf[[z, yi, xi, 2]] += yf_zy[[yi, z, xi, flow_x_channel]]; // dX
+                yf[[z, yi, xi, 3]] += yf_zy[[yi, z, xi, cellprob_channel]]; // cellprob
             }
         }
     }
@@ -446,13 +543,13 @@ pub fn run_3d_with_progress(
         bsize,
         progress,
     )?;
-    // yf_zx is (Lx, Lz, Ly, 3) with channels [dZ, dY, cellprob_zx]
+    // Map ZX first plane-flow channel -> dZ and second -> dY.
     for z in 0..lz {
         for yi in 0..ly {
             for xi in 0..lx {
-                yf[[z, yi, xi, 0]] += yf_zx[[xi, z, yi, 0]]; // dZ
-                yf[[z, yi, xi, 1]] += yf_zx[[xi, z, yi, 1]]; // dY
-                yf[[z, yi, xi, 3]] += yf_zx[[xi, z, yi, 2]]; // cellprob
+                yf[[z, yi, xi, 0]] += yf_zx[[xi, z, yi, flow_y_channel]]; // dZ
+                yf[[z, yi, xi, 1]] += yf_zx[[xi, z, yi, flow_x_channel]]; // dY
+                yf[[z, yi, xi, 3]] += yf_zx[[xi, z, yi, cellprob_channel]]; // cellprob
             }
         }
     }
@@ -460,9 +557,22 @@ pub fn run_3d_with_progress(
     Ok((yf, styles_zx))
 }
 
+fn run_3d_plane_output_channels(nout: usize) -> Result<(usize, usize, usize)> {
+    if nout < 3 {
+        return Err(CellposeError::Shape(format!(
+            "network output must have at least 3 channels, got {nout}"
+        )));
+    }
+    Ok((0, 1, nout - 1))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{assign_device, use_gpu, Device};
+    use super::{
+        assign_device, resize_run_net_input, run_3d_plane_output_channels,
+        run_net_images_per_iteration, use_gpu, Device,
+    };
+    use ndarray::Array4;
 
     #[test]
     fn assign_device_returns_python_style_device_and_gpu_flag() {
@@ -474,5 +584,40 @@ mod tests {
     #[test]
     fn use_gpu_rejects_non_torch_parity_mode() {
         assert!(use_gpu(0, false).is_err());
+    }
+
+    #[test]
+    fn run_3d_plane_channels_match_python_core() {
+        assert_eq!(run_3d_plane_output_channels(3).unwrap(), (0, 1, 2));
+        assert_eq!(run_3d_plane_output_channels(5).unwrap(), (0, 1, 4));
+        assert!(run_3d_plane_output_channels(2).is_err());
+    }
+
+    #[test]
+    fn run_net_resize_branch_matches_python_rsz_shape_rules() {
+        let img = Array4::<f32>::zeros((2, 5, 7, 3));
+
+        let same = resize_run_net_input(&img, None);
+        assert_eq!(same.dim(), (2, 5, 7, 3));
+
+        let scalar = resize_run_net_input(&img, Some([0.5, 0.5]));
+        assert_eq!(scalar.dim(), (2, 2, 3, 3));
+
+        let anisotropic = resize_run_net_input(&img, Some([2.0, 0.5]));
+        assert_eq!(anisotropic.dim(), (2, 10, 3, 3));
+    }
+
+    #[test]
+    fn run_net_resize_branch_keeps_python_int_truncation() {
+        let img = Array4::<f32>::zeros((2, 11, 13, 3));
+        let resized = resize_run_net_input(&img, Some([0.5, 2.0]));
+        assert_eq!(resized.dim(), (2, 5, 26, 3));
+    }
+
+    #[test]
+    fn run_net_groups_slices_like_python_nimgs_rule() {
+        assert_eq!(run_net_images_per_iteration(8, 1), 8);
+        assert_eq!(run_net_images_per_iteration(8, 4), 2);
+        assert_eq!(run_net_images_per_iteration(8, 9), 1);
     }
 }

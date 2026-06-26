@@ -2,6 +2,7 @@
 
 Rust translation of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
 
+* 2026-06-27: each file passes 2 audits. real data testing still needed though
 * 2026-06-25: Proper audit is ongoing
 
 
@@ -24,7 +25,8 @@ But:
 * **This approach should still be considered experimental**. The LLM technology is immature and has sharp corners. But there are opportunities to reap, and the genie is not going back to the bottle. This translation is as much aimed to learn how to improve the technology and get feedback on the results.
 * Translations are not endorsed by the original authors unless otherwise noted. **Do not send bug reports to the original developers**. Use our Github issues page instead.
 * **Do not trust the benchmarks on this page**. They are used to help evaluate the translation. If you want improved performance, you generally have to use this code as a library, and use the additional tricks it offers. We generally accept performance losses in order to reduce our dependency issues
-* **Check the original Github pages for information about the package**. This README is kept sparse on purpose. It is not meant to be the primary source of information
+* **Check the original Github pages for information about the package**. This README is kept sparse on purpose. It is not meant to be the primary source of information.
+* Translation parity is tracked file-by-file in `TOAUDIT.md`. A file is only marked done after two clean audits in a row.
 
 
 ## Features
@@ -39,11 +41,16 @@ But:
 - CLI with the same interface as the Python version
 - Usable as a Rust library (`cellpose` crate)
 
-**Not included:** GUI, Python bindings, training (stub only).
+Compatibility note: `save_mpl` writes the Cellpose four-panel summary image using
+the same panel data path as Python, but byte-identical matplotlib titles, axes,
+spacing, and layout are out of scope for this translation.
+
+**Not included:** GUI, Python bindings, denoise/deblur restoration models, BioImage.IO export helpers, and distributed segmentation helpers.
 
 ## Installation
 
-Requires Rust 1.70+.
+Requires a current stable Rust toolchain. This repository does not currently
+declare a minimum supported Rust version.
 
 ```bash
 # Clone the repository
@@ -62,28 +69,18 @@ cargo build --release --features metal
 
 ### Model weights
 
-The pretrained CP-SAM model must be placed at `~/.cellpose/models/cpsam_global.safetensors`.
+The default CP-SAM model is cached at `~/.cellpose/models/cpsam`, matching
+Python's `cpsam` model name. The cache directory can be overridden with
+`CELLPOSE_LOCAL_MODELS_PATH`.
 
-To prepare it from the original cellpose weights:
+To prepare the default model cache:
 
-1. Obtain `cpsam.safetensors` from the [cellpose releases](https://github.com/MouseLand/cellpose)
-2. Convert relative position embeddings for candle compatibility:
-
-```python
-import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
-
-tensors = load_file("~/.cellpose/models/cpsam.safetensors")
-for k, v in list(tensors.items()):
-    if ("rel_pos_h" in k or "rel_pos_w" in k) and v.shape[0] != 63:
-        tensors[k] = F.interpolate(
-            v.unsqueeze(0).unsqueeze(0).float(),
-            size=(63, v.shape[1]), mode="bilinear", align_corners=False
-        ).squeeze(0).squeeze(0)
-tensors.setdefault("diam_labels", torch.tensor([30.0]))
-tensors.setdefault("diam_mean", torch.tensor([30.0]))
-save_file(tensors, "~/.cellpose/models/cpsam_global.safetensors")
+```bash
+cellpose --download_model
 ```
+
+The CLI and `CellposeModel::new_default(...)` also download the default model
+on demand if it is missing.
 
 ## Usage
 
@@ -99,7 +96,7 @@ use cellpose::core::Device;
 use cellpose::io;
 
 // Load the pretrained model
-let model_path = Path::new("/home/user/.cellpose/models/cpsam_global.safetensors");
+let model_path = Path::new("/home/user/.cellpose/models/cpsam");
 let model = CellposeModel::new(model_path, Device::Cpu, None).unwrap();
 
 // Read an image
@@ -147,18 +144,23 @@ let output = model.eval(&img, &params).unwrap();
 #### Saving results
 
 ```rust
-use cellpose::io;
+use cellpose::io::{self, SaveMasksOptions};
 use std::path::Path;
 
 // Save masks as PNG
 let masks_f32 = output.masks.mapv(|v| v as f32);
+let options = SaveMasksOptions {
+    png: true,
+    tif: false,
+    suffix: "_cp_masks",
+    ..Default::default()
+};
 io::save_masks(
+    Some(&img),
     &masks_f32,
+    &[],
     Path::new("cells.png"),  // base filename
-    true,                     // save as PNG
-    false,                    // don't save as TIFF
-    "_cp_masks",              // suffix
-    None,                     // save in same directory as input
+    &options,
 ).unwrap();
 // Creates "cells_cp_masks.png"
 ```
@@ -206,7 +208,13 @@ for path in &files {
     println!("{}: {} cells", path.display(), n);
 
     let masks_f32 = output.masks.mapv(|v| v as f32);
-    io::save_masks(&masks_f32, path, true, false, "_cp_masks", None).unwrap();
+    let options = SaveMasksOptions {
+        png: true,
+        tif: false,
+        suffix: "_cp_masks",
+        ..Default::default()
+    };
+    io::save_masks(Some(&img), &masks_f32, &[], path, &options).unwrap();
 }
 ```
 
@@ -253,14 +261,15 @@ src/
   lib.rs             # Public API re-exports
   error.rs           # Error types
   transforms.rs      # Image normalization, tiling, conversion
-  io.rs              # Image I/O (TIFF, PNG)
+  io.rs              # Image I/O (TIFF, PNG), Cellpose result files, ROI output
   core.rs            # Device management, tiled network execution
   dynamics.rs        # Flow diffusion, Euler integration, mask computation
   network.rs         # ViT-SAM neural network (candle)
   models.rs          # CellposeModel API
   utils.rs           # Mask post-processing, hole filling, stitching
-  metrics.rs         # Evaluation metrics (stub)
-  train.rs           # Training pipeline (stub)
+  metrics.rs         # Evaluation metrics
+  train.rs           # Training pipeline
+  plot.rs            # Summary figures, outlines, mask overlays
 cellpose-cli/        # CLI binary
   Cargo.toml
   src/main.rs
@@ -286,8 +295,8 @@ Inference time includes tiling, normalization, network forward pass, flow dynami
 - [x] Phase 1: Image I/O, transforms, normalization, tiling
 - [x] Phase 2: Neural network inference (ViT-SAM in candle), flow dynamics, mask computation
 - [x] Phase 3: Full CLI (PNG/TIFF/flows/outlines/TXT output, progress bar, GPU support)
-- [ ] Phase 4: Training pipeline
-- [ ] Phase 5: Image restoration (denoise/deblur), BioImageIO export, evaluation metrics
+- [x] Phase 4: Training pipeline
+- [ ] Continue file-by-file translation audits in `TOAUDIT.md`
 
 ## Citation
 

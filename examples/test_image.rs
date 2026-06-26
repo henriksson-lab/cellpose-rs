@@ -169,7 +169,7 @@ fn main() {
     );
 
     let t0 = Instant::now();
-    let diam = cellpose::utils::diameters(&masks_clean);
+    let diam = cellpose::utils::diameter(&masks_clean);
     let d_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("[utils] diameters: {:.1} px, {:.1} ms", diam, d_ms);
 

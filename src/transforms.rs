@@ -153,6 +153,8 @@ pub fn average_tiles(
             for xi in 0..lx {
                 if navg[[yi, xi]] > 0.0 {
                     yf[[c, yi, xi]] /= navg[[yi, xi]] as f32;
+                } else {
+                    yf[[c, yi, xi]] = f32::NAN;
                 }
             }
         }
@@ -309,8 +311,32 @@ pub fn make_tiles(imgi: &Array3<f32>, bsize: usize, augment: bool, tile_overlap:
 /// # Returns
 /// Normalized f32 array with same shape
 pub fn normalize99(y: &ArrayD<f32>, lower: f64, upper: f64) -> ArrayD<f32> {
+    normalize99_downsample(y, lower, upper, false)
+}
+
+/// Normalize image with Python `normalize99(..., downsample=...)` semantics.
+///
+/// Rust keeps `normalize99` as the common default wrapper and exposes this
+/// helper for callers that need Python's large-array percentile downsampling
+/// branch.
+pub fn normalize99_downsample(
+    y: &ArrayD<f32>,
+    lower: f64,
+    upper: f64,
+    downsample: bool,
+) -> ArrayD<f32> {
     let mut x = y.mapv(|v| v as f64);
-    let mut sorted: Vec<f64> = x.iter().copied().collect();
+    let mut sorted: Vec<f64> = if downsample && x.len() > 224usize.pow(3) {
+        let mut step: Vec<usize> = x.shape().iter().map(|&dim| (dim / 224).max(1)).collect();
+        if x.ndim() == 3 {
+            step[0] = (x.shape()[0] / 50).max(1);
+        }
+        let mut values = Vec::new();
+        collect_strided_values(&x, &step, 0, &mut Vec::with_capacity(x.ndim()), &mut values);
+        values
+    } else {
+        x.iter().copied().collect()
+    };
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     let n = sorted.len();
@@ -328,6 +354,24 @@ pub fn normalize99(y: &ArrayD<f32>, lower: f64, upper: f64) -> ArrayD<f32> {
     }
 
     x.mapv(|v| v as f32)
+}
+
+fn collect_strided_values(
+    x: &ndarray::ArrayD<f64>,
+    step: &[usize],
+    axis: usize,
+    index: &mut Vec<usize>,
+    values: &mut Vec<f64>,
+) {
+    if axis == x.ndim() {
+        values.push(x[IxDyn(index)]);
+        return;
+    }
+    for i in (0..x.shape()[axis]).step_by(step[axis].max(1)) {
+        index.push(i);
+        collect_strided_values(x, step, axis + 1, index, values);
+        index.pop();
+    }
 }
 
 /// Normalize each channel of an image.
@@ -413,7 +457,7 @@ pub fn normalize_img(img: &ArrayD<f32>, params: &NormalizeParams) -> Result<Arra
                     let channel_data = extract_last_channel(&img_norm, c);
                     let ptp = channel_ptp(&channel_data);
                     if ptp > 0.0 {
-                        let normed = normalize99(&channel_data, pct_lo, pct_hi);
+                        let normed = normalize99_downsample(&channel_data, pct_lo, pct_hi, true);
                         set_last_channel(&mut img_norm, c, &normed);
                         cgood[c] = true;
                     }
@@ -426,7 +470,7 @@ pub fn normalize_img(img: &ArrayD<f32>, params: &NormalizeParams) -> Result<Arra
                         let slice_data = extract_zslice_channel(&img_norm, z, c);
                         let ptp = channel_ptp(&slice_data);
                         if ptp > 0.0 {
-                            let normed = normalize99(&slice_data, pct_lo, pct_hi);
+                            let normed = normalize99_downsample(&slice_data, pct_lo, pct_hi, true);
                             set_zslice_channel(&mut img_norm, z, c, &normed);
                             cgood[c] = true;
                         }
@@ -510,7 +554,7 @@ impl Default for NormalizeParams {
 ///
 /// Output always has 3 channels (zero-padded if fewer, truncated if more).
 ///
-/// - 2D input (H, W) → (H, W, 3) grayscale replicated
+/// - 2D input (H, W) -> (H, W, 3) with grayscale in channel 0
 /// - 3D input (H, W, C) or (C, H, W) → (H, W, 3)
 /// - 3D do_3d with z_axis → (Z, H, W, 3) via convert_image_3d
 /// - 4D input (N, H, W, C) → (N, H, W, 3)
@@ -838,7 +882,11 @@ fn pad_image_nd_impl(
             (0, 0)
         };
         pad_widths[ndim - 3] = [zpad1, zpad2];
-        Some((zpad1..zpad1 + lz).collect())
+        if zpad {
+            Some((zpad1..zpad1 + lz).collect())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -928,7 +976,11 @@ pub fn resize_image(
 ) -> Result<ArrayD<f32>> {
     let (ly, lx) = match (ly, lx, rsz) {
         (Some(ly), Some(lx), _) => (ly, lx),
-        (Some(ly), None, _) => (ly, ly),
+        (Some(_), None, _) => {
+            return Err(CellposeError::Shape(
+                "must give Lx when Ly is specified without rsz".into(),
+            ));
+        }
         (None, _, Some(rsz)) => {
             let shape = img0.shape();
             if no_channels {
@@ -993,165 +1045,488 @@ pub fn resize_image(
 
 // ─── Training augmentation ──────────────────────────────────────────────────
 
+/// Parameters for Python `random_rotate_and_resize`.
+#[derive(Clone, Debug)]
+pub struct RandomRotateAndResizeParams {
+    pub scale_range: Option<f64>,
+    pub xy: (usize, usize),
+    pub do_3d: bool,
+    pub zcrop: usize,
+    pub do_flip: bool,
+    pub rotate: bool,
+    pub rescale: Option<Vec<f32>>,
+    pub unet: bool,
+    pub random_per_image: bool,
+}
+
+impl Default for RandomRotateAndResizeParams {
+    fn default() -> Self {
+        Self {
+            scale_range: Some(1.0),
+            xy: (224, 224),
+            do_3d: false,
+            zcrop: 48,
+            do_flip: true,
+            rotate: true,
+            rescale: None,
+            unet: false,
+            random_per_image: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AugmentState {
+    flip: bool,
+    flip_z: bool,
+    theta: f64,
+    scale: f32,
+    cc1_x: f64,
+    cc1_y: f64,
+    lz: usize,
+    iz: usize,
+}
+
 /// Random rotate, scale, flip, and crop for training augmentation.
 ///
-/// Applies random affine transformations to an image and its corresponding
-/// label/flow targets, matching Python cellpose's `random_rotate_and_resize()`.
-///
-/// # Arguments
-/// * `img` - Input image, shape [nchan, H, W]
-/// * `labels` - Training labels, shape [nlabels, H, W]. The final two
-///   channels are `[flowY, flowX]`; preceding channels are discrete
-///   labels/classes such as cell probability or semantic class IDs.
-/// * `crop_size` - Output crop size (square)
-/// * `scale_range` - Random scale range (0.5 → scale in [0.75, 1.25])
-/// * `rescale` - Pre-rescale factor (diameter-based)
-///
-/// # Returns
-/// (augmented_img [nchan, crop_size, crop_size], augmented_labels [nlabels, crop_size, crop_size])
+/// This mirrors Python cellpose's `random_rotate_and_resize(X, Y, ...)` list API:
+/// `x` contains images shaped `[nchan, Ly, Lx]` or `[nchan, Lz, Ly, Lx]`,
+/// optional `y` contains labels shaped `[nt, Ly, Lx]` or `[nt, Lz, Ly, Lx]`,
+/// and the return is `(imgi, lbl, scale)` with batch axis first.
 pub fn random_rotate_and_resize(
-    img: &Array3<f32>,
-    labels: &Array3<f32>,
-    crop_size: usize,
-    scale_range: f64,
-    rescale: f32,
-) -> (Array3<f32>, Array3<f32>) {
-    use rand::Rng;
-    let mut rng = rand::rng();
-
-    let (nchan, h, w) = img.dim();
-    let (nlabels, _, _) = labels.dim();
-
-    // Random flip (50% horizontal)
-    let do_flip = rng.random_bool(0.5);
-
-    // Random rotation angle
-    let theta: f64 = rng.random::<f64>() * 2.0 * std::f64::consts::PI;
-
-    // Random scale
-    let scale = if scale_range > 0.0 {
-        let s = (1.0 - scale_range / 2.0) + scale_range * rng.random::<f64>();
-        s * rescale as f64
-    } else {
-        rescale as f64
-    };
-
-    // Effective source size that maps to crop_size
-    let src_size = crop_size as f64 / scale;
-
-    // Random crop center offset
-    let cx = w as f64 / 2.0 + (rng.random::<f64>() - 0.5) * (w as f64 - src_size).max(0.0);
-    let cy = h as f64 / 2.0 + (rng.random::<f64>() - 0.5) * (h as f64 - src_size).max(0.0);
-
-    // Build inverse affine: for each output pixel, find the source pixel
-    let cos_t = theta.cos();
-    let sin_t = theta.sin();
-    let out_cx = crop_size as f64 / 2.0;
-    let out_cy = crop_size as f64 / 2.0;
-
-    // Augment image (bilinear interpolation)
-    let mut out_img = Array3::<f32>::zeros((nchan, crop_size, crop_size));
-    for oy in 0..crop_size {
-        for ox in 0..crop_size {
-            let mut dx = (ox as f64 - out_cx) / scale;
-            let dy = (oy as f64 - out_cy) / scale;
-
-            if do_flip {
-                dx = -dx;
-            }
-
-            // Rotate
-            let sx = cx + dx * cos_t - dy * sin_t;
-            let sy = cy + dx * sin_t + dy * cos_t;
-
-            // Bilinear sample from source
-            if sx >= 0.0 && sx < (w - 1) as f64 && sy >= 0.0 && sy < (h - 1) as f64 {
-                let x0 = sx.floor() as usize;
-                let y0 = sy.floor() as usize;
-                let x1 = x0 + 1;
-                let y1 = y0 + 1;
-                let fx = sx - x0 as f64;
-                let fy = sy - y0 as f64;
-
-                for c in 0..nchan {
-                    let v = (1.0 - fy) * (1.0 - fx) * img[[c, y0, x0]] as f64
-                        + (1.0 - fy) * fx * img[[c, y0, x1]] as f64
-                        + fy * (1.0 - fx) * img[[c, y1, x0]] as f64
-                        + fy * fx * img[[c, y1, x1]] as f64;
-                    out_img[[c, oy, ox]] = v as f32;
-                }
+    x: &[ArrayD<f32>],
+    y: Option<&[ArrayD<f32>]>,
+    params: &RandomRotateAndResizeParams,
+    rng: &mut impl rand::Rng,
+) -> Result<(ArrayD<f32>, Option<ArrayD<f32>>, Vec<f32>)> {
+    if x.is_empty() {
+        return Err(CellposeError::Shape(
+            "X must contain at least one image".into(),
+        ));
+    }
+    if let Some(labels) = y {
+        if labels.len() != x.len() {
+            return Err(CellposeError::Shape(format!(
+                "Y length {} does not match X length {}",
+                labels.len(),
+                x.len()
+            )));
+        }
+    }
+    if let Some(rescale) = &params.rescale {
+        if rescale.len() != x.len() {
+            return Err(CellposeError::Shape(format!(
+                "rescale length {} does not match X length {}",
+                rescale.len(),
+                x.len()
+            )));
+        }
+    }
+    for (i, img) in x.iter().enumerate() {
+        if img.ndim() > 3 && !params.do_3d {
+            return Err(CellposeError::Shape(format!(
+                "X[{i}] has {} dimensions; do_3D must be true for [nchan, z, y, x] images",
+                img.ndim()
+            )));
+        }
+    }
+    if let Some(labels) = y {
+        for (i, label) in labels.iter().enumerate() {
+            if label.ndim() > 3 && !params.do_3d {
+                return Err(CellposeError::Shape(format!(
+                    "Y[{i}] has {} dimensions; do_3D must be true for [nlabels, z, y, x] labels",
+                    label.ndim()
+                )));
             }
         }
     }
 
-    // Augment labels
-    let mut out_lbl = Array3::<f32>::zeros((nlabels, crop_size, crop_size));
-    for oy in 0..crop_size {
-        for ox in 0..crop_size {
-            let mut dx = (ox as f64 - out_cx) / scale;
-            let dy = (oy as f64 - out_cy) / scale;
+    let nimg = x.len();
+    let nchan = if x[0].ndim() > 2 { x[0].shape()[0] } else { 1 };
+    let shape_3d = params.do_3d && x[0].ndim() > 3;
+    let mut out_shape = if shape_3d {
+        vec![nimg, nchan, params.zcrop, params.xy.0, params.xy.1]
+    } else {
+        vec![nimg, nchan, params.xy.0, params.xy.1]
+    };
+    let mut imgi = ArrayD::<f32>::zeros(IxDyn(&out_shape));
 
-            if do_flip {
-                dx = -dx;
+    let nt = y.map(|labels| {
+        if labels[0].ndim() > 2 {
+            labels[0].shape()[0]
+        } else {
+            1
+        }
+    });
+    let mut lbl = nt.map(|nt| {
+        out_shape[1] = nt;
+        ArrayD::<f32>::zeros(IxDyn(&out_shape))
+    });
+    let mut scale = vec![1.0f32; nimg];
+    let mut state = None;
+
+    for n in 0..nimg {
+        if params.random_per_image || n == 0 {
+            state = Some(make_augment_state(&x[n], n, params, rng)?);
+        }
+        let st = state.expect("augmentation state initialized");
+        if params.random_per_image || n == 0 {
+            scale[n] = st.scale;
+        }
+        augment_one(
+            &x[n],
+            y.map(|labels| &labels[n]),
+            &mut imgi,
+            lbl.as_mut(),
+            n,
+            nt,
+            params,
+            st,
+        )?;
+    }
+
+    Ok((imgi, lbl, scale))
+}
+
+fn make_augment_state(
+    img: &ArrayD<f32>,
+    n: usize,
+    params: &RandomRotateAndResizeParams,
+    rng: &mut impl rand::Rng,
+) -> Result<AugmentState> {
+    if img.ndim() < 2 {
+        return Err(CellposeError::Shape(format!(
+            "X[{n}] has {} dimensions, expected at least 2",
+            img.ndim()
+        )));
+    }
+    let ly = img.shape()[img.ndim() - 2];
+    let lx = img.shape()[img.ndim() - 1];
+    let flip = rng.random::<f64>() > 0.5;
+    let theta = if params.rotate {
+        rng.random::<f64>() * std::f64::consts::PI * 2.0
+    } else {
+        0.0
+    };
+    let rescale = params.rescale.as_ref().map(|r| r[n] as f64).unwrap_or(1.0);
+    let scale = augmentation_scale_option(rng.random::<f64>(), params.scale_range, rescale) as f32;
+    let dxy_x =
+        (rng.random::<f64>() - 0.5) * (lx as f64 * scale as f64 - params.xy.1 as f64).max(0.0);
+    let dxy_y =
+        (rng.random::<f64>() - 0.5) * (ly as f64 * scale as f64 - params.xy.0 as f64).max(0.0);
+    let cc_x = lx as f64 / 2.0;
+    let cc_y = ly as f64 / 2.0;
+    let cc1_x = cc_x - (lx as f64 - params.xy.1 as f64) / 2.0 + dxy_x;
+    let cc1_y = cc_y - (ly as f64 - params.xy.0 as f64) / 2.0 + dxy_y;
+
+    let mut flip_z = false;
+    let mut lz = 0;
+    let mut iz = 0;
+    if params.do_3d {
+        if img.ndim() <= 3 {
+            return Err(CellposeError::Shape(
+                "do_3D requires images shaped [nchan, Lz, Ly, Lx]".into(),
+            ));
+        }
+        let lz_total = img.shape()[img.ndim() - 3];
+        flip_z = rng.random::<f64>() > 0.5;
+        lz = (params.zcrop as f32 / scale).round().max(1.0) as usize;
+        if lz >= lz_total {
+            return Err(CellposeError::Shape(format!(
+                "zcrop/scale gives lz={lz}, but image z dimension is {lz_total}"
+            )));
+        }
+        iz = rng.random_range(0..(lz_total - lz));
+    }
+
+    Ok(AugmentState {
+        flip,
+        flip_z,
+        theta,
+        scale,
+        cc1_x,
+        cc1_y,
+        lz,
+        iz,
+    })
+}
+
+fn augment_one(
+    img: &ArrayD<f32>,
+    labels: Option<&ArrayD<f32>>,
+    imgi: &mut ArrayD<f32>,
+    mut lbl: Option<&mut ArrayD<f32>>,
+    n: usize,
+    nt: Option<usize>,
+    params: &RandomRotateAndResizeParams,
+    st: AugmentState,
+) -> Result<()> {
+    let nchan = if img.ndim() > 2 { img.shape()[0] } else { 1 };
+    let shape_3d = params.do_3d && img.ndim() > 3;
+    let z_out = if shape_3d { params.zcrop } else { 1 };
+    let z_sample = if shape_3d { st.lz } else { 1 };
+
+    for k in 0..nchan {
+        if shape_3d {
+            let mut img0 = Array3::<f32>::zeros((st.lz, params.xy.0, params.xy.1));
+            for z in 0..st.lz {
+                let src_z = if params.do_flip && st.flip_z {
+                    st.iz + st.lz - 1 - z
+                } else {
+                    st.iz + z
+                };
+                warp_plane(
+                    img,
+                    k,
+                    Some(src_z),
+                    &mut img0.slice_mut(s![z, .., ..]),
+                    params,
+                    st,
+                    false,
+                    false,
+                );
             }
+            resize_zy(&img0, imgi, n, k, params.xy.1, z_out, params, false);
+        } else {
+            let mut out = imgi
+                .slice_mut(s![n, k, .., ..])
+                .into_dimensionality::<Ix2>()
+                .expect("2D augmentation output slice");
+            warp_plane(img, k, None, &mut out, params, st, false, false);
+        }
+    }
 
-            let sx = cx + dx * cos_t - dy * sin_t;
-            let sy = cy + dx * sin_t + dy * cos_t;
-
-            if sx >= 0.0 && sx < (w - 1) as f64 && sy >= 0.0 && sy < (h - 1) as f64 {
-                let x0 = sx.floor() as usize;
-                let y0 = sy.floor() as usize;
-                let x1 = x0 + 1;
-                let y1 = y0 + 1;
-                let fx = sx - x0 as f64;
-                let fy = sy - y0 as f64;
-
-                let flow_start = nlabels.saturating_sub(2);
-                let nn_x = sx.round() as usize;
-                let nn_y = sy.round() as usize;
-
-                for c in 0..nlabels {
-                    if c < flow_start {
-                        out_lbl[[c, oy, ox]] = labels[[c, nn_y.min(h - 1), nn_x.min(w - 1)]];
+    if let (Some(labels), Some(lbl_out), Some(nt)) = (labels, lbl.as_mut(), nt) {
+        for k in 0..nt {
+            let nearest = k < nt.saturating_sub(2);
+            if shape_3d {
+                let mut lbl0 = Array3::<f32>::zeros((z_sample, params.xy.0, params.xy.1));
+                for z in 0..z_sample {
+                    let src_z = if params.do_flip && st.flip_z {
+                        st.iz + z_sample - 1 - z
                     } else {
-                        let v = (1.0 - fy) * (1.0 - fx) * labels[[c, y0, x0]] as f64
-                            + (1.0 - fy) * fx * labels[[c, y0, x1]] as f64
-                            + fy * (1.0 - fx) * labels[[c, y1, x0]] as f64
-                            + fy * fx * labels[[c, y1, x1]] as f64;
-                        out_lbl[[c, oy, ox]] = v as f32;
+                        st.iz + z
+                    };
+                    warp_plane(
+                        labels,
+                        k,
+                        Some(src_z),
+                        &mut lbl0.slice_mut(s![z, .., ..]),
+                        params,
+                        st,
+                        nearest,
+                        k == nt - 1 && nt > 1 && !params.unet && params.do_flip && st.flip,
+                    );
+                }
+                resize_zy(&lbl0, lbl_out, n, k, params.xy.1, z_out, params, nearest);
+            } else {
+                let mut out = lbl_out
+                    .slice_mut(s![n, k, .., ..])
+                    .into_dimensionality::<Ix2>()
+                    .expect("2D label output slice");
+                warp_plane(
+                    labels,
+                    k,
+                    None,
+                    &mut out,
+                    params,
+                    st,
+                    nearest,
+                    k == nt - 1 && nt > 1 && !params.unet && params.do_flip && st.flip,
+                );
+            }
+        }
+        if nt > 1 && !params.unet {
+            if shape_3d && params.do_flip && st.flip_z {
+                let flow_z = nt - 3;
+                for z in 0..params.zcrop {
+                    for yy in 0..params.xy.0 {
+                        for xx in 0..params.xy.1 {
+                            lbl_out[[n, flow_z, z, yy, xx]] = -lbl_out[[n, flow_z, z, yy, xx]];
+                        }
                     }
                 }
             }
+            rotate_label_flows(lbl_out, n, nt, shape_3d, params, st);
         }
     }
 
-    // Rotate the final [flowY, flowX] vector pair by -theta to compensate
-    // for the image rotation, matching Python's labels[-2:] convention.
-    if nlabels > 1 {
-        let flow_y = nlabels - 2;
-        let flow_x = nlabels - 1;
-        let cos_neg = (-theta).cos() as f32;
-        let sin_neg = (-theta).sin() as f32;
-        for oy in 0..crop_size {
-            for ox in 0..crop_size {
-                let fy = out_lbl[[flow_y, oy, ox]];
-                let fx = out_lbl[[flow_x, oy, ox]];
+    Ok(())
+}
 
-                let new_fy = fy * cos_neg - fx * sin_neg;
-                let mut new_fx = fy * sin_neg + fx * cos_neg;
+fn warp_plane(
+    src: &ArrayD<f32>,
+    channel: usize,
+    z: Option<usize>,
+    out: &mut ndarray::ArrayViewMut2<'_, f32>,
+    params: &RandomRotateAndResizeParams,
+    st: AugmentState,
+    nearest: bool,
+    negate: bool,
+) {
+    let ly = src.shape()[src.ndim() - 2];
+    let lx = src.shape()[src.ndim() - 1];
+    let cc_x = lx as f64 / 2.0;
+    let cc_y = ly as f64 / 2.0;
+    let cos_t = st.theta.cos();
+    let sin_t = st.theta.sin();
+    let scale = st.scale as f64;
 
-                // Negate flowX if flipped
-                if do_flip {
-                    new_fx = -new_fx;
-                }
+    for oy in 0..params.xy.0 {
+        for ox in 0..params.xy.1 {
+            let dx = (ox as f64 - st.cc1_x) / scale;
+            let dy = (oy as f64 - st.cc1_y) / scale;
+            let mut sx = cc_x + cos_t * dx + sin_t * dy;
+            let sy = cc_y - sin_t * dx + cos_t * dy;
+            if params.do_flip && st.flip {
+                sx = lx as f64 - 1.0 - sx;
+            }
+            let mut value = if nearest {
+                sample_nearest(src, channel, z, sy, sx)
+            } else {
+                sample_bilinear(src, channel, z, sy, sx)
+            };
+            if negate {
+                value = -value;
+            }
+            out[[oy, ox]] = value;
+        }
+    }
+}
 
-                out_lbl[[flow_y, oy, ox]] = new_fy;
-                out_lbl[[flow_x, oy, ox]] = new_fx;
+fn sample_nearest(src: &ArrayD<f32>, channel: usize, z: Option<usize>, y: f64, x: f64) -> f32 {
+    let ly = src.shape()[src.ndim() - 2];
+    let lx = src.shape()[src.ndim() - 1];
+    let yy = y.round() as isize;
+    let xx = x.round() as isize;
+    if yy < 0 || yy >= ly as isize || xx < 0 || xx >= lx as isize {
+        return 0.0;
+    }
+    let yy = yy as usize;
+    let xx = xx as usize;
+    match (src.ndim(), z) {
+        (2, _) => src[[yy, xx]],
+        (3, None) => src[[channel, yy, xx]],
+        (_, Some(zz)) => src[[channel, zz, yy, xx]],
+        _ => 0.0,
+    }
+}
+
+fn sample_bilinear(src: &ArrayD<f32>, channel: usize, z: Option<usize>, y: f64, x: f64) -> f32 {
+    let ly = src.shape()[src.ndim() - 2];
+    let lx = src.shape()[src.ndim() - 1];
+    if x <= -1.0 || x >= lx as f64 || y <= -1.0 || y >= ly as f64 {
+        return 0.0;
+    }
+    let x0 = x.floor() as isize;
+    let y0 = y.floor() as isize;
+    let x1 = x0 + 1;
+    let y1 = y0 + 1;
+    let fx = (x - x0 as f64) as f32;
+    let fy = (y - y0 as f64) as f32;
+    let get = |yy: isize, xx: isize| {
+        if yy < 0 || yy >= ly as isize || xx < 0 || xx >= lx as isize {
+            return 0.0;
+        }
+        let yy = yy as usize;
+        let xx = xx as usize;
+        match (src.ndim(), z) {
+            (2, _) => src[[yy, xx]],
+            (3, None) => src[[channel, yy, xx]],
+            (_, Some(zz)) => src[[channel, zz, yy, xx]],
+            _ => 0.0,
+        }
+    };
+    (1.0 - fy) * (1.0 - fx) * get(y0, x0)
+        + (1.0 - fy) * fx * get(y0, x1)
+        + fy * (1.0 - fx) * get(y1, x0)
+        + fy * fx * get(y1, x1)
+}
+
+fn resize_zy(
+    src: &Array3<f32>,
+    dst: &mut ArrayD<f32>,
+    n: usize,
+    c: usize,
+    width: usize,
+    z_out: usize,
+    params: &RandomRotateAndResizeParams,
+    nearest: bool,
+) {
+    if src.dim().0 == z_out {
+        for z in 0..z_out {
+            dst.slice_mut(s![n, c, z, .., ..])
+                .assign(&src.slice(s![z, .., ..]));
+        }
+        return;
+    }
+    let z_in = src.dim().0;
+    for yy in 0..params.xy.0 {
+        let plane = Array2::from_shape_fn((z_in, width), |(z, xx)| src[[z, yy, xx]]);
+        let resized = if nearest {
+            resize_nearest_2d(&plane, z_out, width)
+        } else {
+            resize_image_2d(&plane, z_out, width)
+        };
+        for z in 0..z_out {
+            for xx in 0..width {
+                dst[[n, c, z, yy, xx]] = resized[[z, xx]];
             }
         }
     }
+}
 
-    (out_img, out_lbl)
+fn resize_nearest_2d(img: &Array2<f32>, new_h: usize, new_w: usize) -> Array2<f32> {
+    let (h, w) = img.dim();
+    if h == new_h && w == new_w {
+        return img.clone();
+    }
+    let scale_y = h as f64 / new_h as f64;
+    let scale_x = w as f64 / new_w as f64;
+    Array2::from_shape_fn((new_h, new_w), |(yi, xi)| {
+        let sy = ((yi as f64 + 0.5) * scale_y - 0.5)
+            .round()
+            .clamp(0.0, (h - 1) as f64) as usize;
+        let sx = ((xi as f64 + 0.5) * scale_x - 0.5)
+            .round()
+            .clamp(0.0, (w - 1) as f64) as usize;
+        img[[sy, sx]]
+    })
+}
+
+fn rotate_label_flows(
+    lbl: &mut ArrayD<f32>,
+    n: usize,
+    nt: usize,
+    shape_3d: bool,
+    params: &RandomRotateAndResizeParams,
+    st: AugmentState,
+) {
+    let flow_y = nt - 2;
+    let flow_x = nt - 1;
+    let cos_neg = (-st.theta).cos() as f32;
+    let sin_neg = (-st.theta).sin() as f32;
+    if shape_3d {
+        for z in 0..params.zcrop {
+            for yy in 0..params.xy.0 {
+                for xx in 0..params.xy.1 {
+                    let v1 = lbl[[n, flow_x, z, yy, xx]];
+                    let v2 = lbl[[n, flow_y, z, yy, xx]];
+                    lbl[[n, flow_y, z, yy, xx]] = -v1 * sin_neg + v2 * cos_neg;
+                    lbl[[n, flow_x, z, yy, xx]] = v1 * cos_neg + v2 * sin_neg;
+                }
+            }
+        }
+    } else {
+        for yy in 0..params.xy.0 {
+            for xx in 0..params.xy.1 {
+                let v1 = lbl[[n, flow_x, yy, xx]];
+                let v2 = lbl[[n, flow_y, yy, xx]];
+                lbl[[n, flow_y, yy, xx]] = -v1 * sin_neg + v2 * cos_neg;
+                lbl[[n, flow_x, yy, xx]] = v1 * cos_neg + v2 * sin_neg;
+            }
+        }
+    }
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -1166,6 +1541,20 @@ fn linspace_int(start: usize, end: usize, n: usize) -> Vec<usize> {
             (start as f64 + t * (end as f64 - start as f64)) as usize
         })
         .collect()
+}
+
+fn augmentation_scale_option(random_unit: f64, scale_range: Option<f64>, rescale: f64) -> f64 {
+    let scale = if let Some(scale_range) = scale_range {
+        let scale_range = scale_range.clamp(0.0, 2.0);
+        (1.0 - scale_range / 2.0) + scale_range * random_unit
+    } else {
+        2.0f64.powf(4.0 * random_unit - 2.0)
+    };
+    if rescale != 0.0 {
+        scale / rescale
+    } else {
+        scale
+    }
 }
 
 fn flip_axis2_inplace(arr: &mut Array5<f32>, j: usize, i: usize, axis: usize) {
@@ -1814,6 +2203,7 @@ fn clamp_index(idx: isize, len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
     #[test]
     fn test_normalize99_basic() {
         let data =
@@ -1822,6 +2212,21 @@ mod tests {
         // Min should be ~0, max should be ~1
         assert!(normed.iter().copied().reduce(f32::min).unwrap().abs() < 0.01);
         assert!((normed.iter().copied().reduce(f32::max).unwrap() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_normalize99_downsample_exposes_python_downsample_parameter() {
+        let data =
+            ArrayD::from_shape_vec(IxDyn(&[4, 5]), (0..20).map(|i| i as f32).collect()).unwrap();
+
+        assert_eq!(
+            normalize99_downsample(&data, 1.0, 99.0, false),
+            normalize99(&data, 1.0, 99.0)
+        );
+        assert_eq!(
+            normalize99_downsample(&data, 1.0, 99.0, true),
+            normalize99(&data, 1.0, 99.0)
+        );
     }
 
     #[test]
@@ -1989,6 +2394,170 @@ mod tests {
     }
 
     #[test]
+    fn test_average_tiles_uncovered_pixels_are_nan_like_python_divide() {
+        let y = ndarray::Array4::<f32>::from_elem((1, 1, 1, 1), 2.0);
+        let out = average_tiles(&y, &[[0, 1]], &[[0, 1]], 2, 2);
+
+        assert!(out[[0, 0, 0]].is_finite());
+        assert!(out[[0, 0, 1]].is_nan());
+        assert!(out[[0, 1, 0]].is_nan());
+        assert!(out[[0, 1, 1]].is_nan());
+    }
+
+    #[test]
+    fn test_random_rotate_resize_scale_divides_by_rescale_like_python() {
+        let scale = augmentation_scale_option(0.25, Some(0.5), 2.0);
+        let expected = ((1.0 - 0.5 / 2.0) + 0.5 * 0.25) / 2.0;
+        assert!((scale - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_returns_python_batch_shapes_and_scale() {
+        let x = vec![
+            Array3::from_elem((2, 8, 9), 1.0).into_dyn(),
+            Array3::from_elem((2, 8, 9), 2.0).into_dyn(),
+        ];
+        let y = vec![
+            Array3::from_elem((3, 8, 9), 0.5).into_dyn(),
+            Array3::from_elem((3, 8, 9), 1.5).into_dyn(),
+        ];
+        let params = RandomRotateAndResizeParams {
+            scale_range: Some(0.0),
+            xy: (6, 7),
+            do_flip: false,
+            rotate: false,
+            rescale: Some(vec![2.0, 4.0]),
+            ..Default::default()
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let (imgi, lbl, scale) = random_rotate_and_resize(&x, Some(&y), &params, &mut rng).unwrap();
+
+        assert_eq!(imgi.shape(), &[2, 2, 6, 7]);
+        assert_eq!(lbl.unwrap().shape(), &[2, 3, 6, 7]);
+        assert_eq!(scale, vec![0.5, 0.25]);
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_accepts_no_labels() {
+        let x = vec![Array3::from_elem((1, 8, 8), 1.0).into_dyn()];
+        let params = RandomRotateAndResizeParams {
+            scale_range: Some(0.0),
+            xy: (4, 4),
+            do_flip: false,
+            rotate: false,
+            ..Default::default()
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+        let (imgi, lbl, scale) = random_rotate_and_resize(&x, None, &params, &mut rng).unwrap();
+
+        assert_eq!(imgi.shape(), &[1, 1, 4, 4]);
+        assert!(lbl.is_none());
+        assert_eq!(scale, vec![1.0]);
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_rejects_4d_without_do_3d() {
+        let x = vec![ArrayD::from_elem(IxDyn(&[3, 1, 4, 5]), 1.0)];
+        let params = RandomRotateAndResizeParams {
+            scale_range: Some(0.0),
+            xy: (4, 5),
+            do_flip: false,
+            rotate: false,
+            ..Default::default()
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+
+        let err = random_rotate_and_resize(&x, None, &params, &mut rng).unwrap_err();
+
+        assert!(err.to_string().contains("do_3D must be true"));
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_identity_preserves_bilinear_borders() {
+        let img = Array3::from_shape_fn((1, 3, 4), |(_, y, x)| (10 * y + x) as f32);
+        let labels = Array3::from_shape_fn((3, 3, 4), |(c, y, x)| (100 * c + 10 * y + x) as f32);
+        let params = RandomRotateAndResizeParams {
+            scale_range: Some(0.0),
+            xy: (3, 4),
+            do_flip: false,
+            rotate: false,
+            ..Default::default()
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let (imgi, lbl, _) = random_rotate_and_resize(
+            &[img.clone().into_dyn()],
+            Some(&[labels.clone().into_dyn()]),
+            &params,
+            &mut rng,
+        )
+        .unwrap();
+        let lbl = lbl.unwrap();
+
+        assert_eq!(imgi[[0, 0, 0, 0]], img[[0, 0, 0]]);
+        assert_eq!(imgi[[0, 0, 2, 3]], img[[0, 2, 3]]);
+        assert_eq!(lbl[[0, 1, 2, 3]], labels[[1, 2, 3]]);
+        assert_eq!(lbl[[0, 2, 2, 3]], labels[[2, 2, 3]]);
+    }
+
+    #[test]
+    fn test_augmentation_sampling_uses_opencv_constant_border() {
+        let img = ndarray::array![[1.0f32, 2.0], [3.0, 4.0]].into_dyn();
+
+        // cv2.remap(..., INTER_LINEAR, BORDER_CONSTANT) for these coordinates:
+        // x=1.25,y=0.0 -> 1.5; x=-0.25,y=0.0 -> 0.75;
+        // x=0.5,y=1.25 -> 2.625.
+        assert!((sample_bilinear(&img, 0, None, 0.0, 1.25) - 1.5).abs() < 1e-6);
+        assert!((sample_bilinear(&img, 0, None, 0.0, -0.25) - 0.75).abs() < 1e-6);
+        assert!((sample_bilinear(&img, 0, None, 1.25, 0.5) - 2.625).abs() < 1e-6);
+
+        // cv2.remap(..., INTER_NEAREST, BORDER_CONSTANT) rounds before checking
+        // the border: x=1.25 is still the edge pixel, while x=1.75 is outside.
+        assert_eq!(sample_nearest(&img, 0, None, 0.0, 1.25), 2.0);
+        assert_eq!(sample_nearest(&img, 0, None, 0.0, 1.75), 0.0);
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_keeps_python_scale_return_when_random_per_image_false() {
+        let x = vec![
+            Array3::from_elem((1, 8, 8), 1.0).into_dyn(),
+            Array3::from_elem((1, 8, 8), 2.0).into_dyn(),
+        ];
+        let params = RandomRotateAndResizeParams {
+            scale_range: Some(1.0),
+            xy: (4, 4),
+            do_flip: false,
+            rotate: false,
+            random_per_image: false,
+            ..Default::default()
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let (_, _, scale) = random_rotate_and_resize(&x, None, &params, &mut rng).unwrap();
+
+        assert_ne!(scale[0], 1.0);
+        assert_eq!(scale[1], 1.0);
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_do_3d_uses_zcrop_shape() {
+        let x = vec![ArrayD::from_elem(IxDyn(&[1, 8, 6, 6]), 1.0)];
+        let y = vec![ArrayD::from_elem(IxDyn(&[3, 8, 6, 6]), 0.0)];
+        let params = RandomRotateAndResizeParams {
+            scale_range: Some(0.0),
+            xy: (4, 5),
+            do_3d: true,
+            zcrop: 3,
+            do_flip: false,
+            rotate: false,
+            ..Default::default()
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+        let (imgi, lbl, _) = random_rotate_and_resize(&x, Some(&y), &params, &mut rng).unwrap();
+
+        assert_eq!(imgi.shape(), &[1, 1, 3, 4, 5]);
+        assert_eq!(lbl.unwrap().shape(), &[1, 3, 3, 4, 5]);
+    }
+
+    #[test]
     fn test_pad_image_nd() {
         let img = ArrayD::from_elem(IxDyn(&[3, 100, 100]), 1.0f32);
         let out = pad_image_nd(&img, 16, 1, None, false);
@@ -2016,6 +2585,15 @@ mod tests {
         assert_eq!(xsub.len(), 21);
         assert_eq!(zsub.len(), 5);
         assert_eq!(padded.ndim(), 4);
+    }
+
+    #[test]
+    fn test_pad_image_nd_4d_without_zpad_omits_zsub() {
+        let img = ArrayD::from_elem(IxDyn(&[3, 5, 20, 21]), 1.0f32);
+        let out = pad_image_nd(&img, 16, 1, None, false);
+        assert!(out.as_python_tuple_zpad().is_none());
+        let (_, _, _, zsub) = out.into_tuple();
+        assert!(zsub.is_none());
     }
 
     #[test]
@@ -2089,5 +2667,13 @@ mod tests {
         let resized = resize_image(&stack, Some(8), Some(10), None, true).unwrap();
         assert_eq!(resized.shape(), &[3, 8, 10]);
         assert_eq!(resized[IxDyn(&[2, 4, 5])], 2.0);
+    }
+
+    #[test]
+    fn test_resize_image_requires_lx_without_rsz_like_python() {
+        let img = ArrayD::from_elem(IxDyn(&[4, 5, 2]), 7.0f32);
+        let err = resize_image(&img, Some(8), None, None, false)
+            .expect_err("Python requires either Ly/Lx or rsz");
+        assert!(err.to_string().contains("must give Lx"));
     }
 }

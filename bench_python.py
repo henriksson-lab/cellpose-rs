@@ -66,9 +66,8 @@ def bench_dynamics():
     """Benchmark dynamics functions."""
     try:
         from cellpose import dynamics
-        import torch
     except ImportError:
-        print("SKIP dynamics benchmarks: cellpose or torch not installed")
+        print("SKIP dynamics benchmarks: cellpose not installed")
         return {}
 
     results = {}
@@ -80,10 +79,9 @@ def bench_dynamics():
         dp, cellprob = make_synthetic_flows(masks)
 
         # follow_flows
-        inds = np.array(np.where(cellprob > 0.0)).T  # (n, 2)
-        dp_torch = torch.from_numpy(dp).float()
+        inds = np.nonzero(cellprob > 0.0)
 
-        t = timeit(dynamics.follow_flows, dp_torch, inds, niter=200, n_runs=3)
+        t = timeit(dynamics.follow_flows, dp, inds, niter=200, n_runs=3)
         results[f"follow_flows/{tag}"] = t
 
         # compute_masks
@@ -134,7 +132,8 @@ def bench_transforms():
 
     for h, w in sizes:
         tag = f"{h}x{w}"
-        img = np.random.rand(3, h, w).astype(np.float32) * 255
+        c, y, x = np.indices((3, h, w))
+        img = ((c * 17 + y * 31 + x * 7) % 256).astype(np.float32)
 
         t = timeit(transforms.make_tiles, img, bsize=224, augment=False,
                    tile_overlap=0.1, n_runs=5)
@@ -145,7 +144,8 @@ def bench_transforms():
         results[f"normalize_img/{tag}"] = t
 
         from cv2 import resize, INTER_LINEAR
-        img_2d = img[0]
+        yy, xx = np.indices((h, w))
+        img_2d = ((yy * 31 + xx * 7) % 256).astype(np.float32)
         t = timeit(resize, img_2d, (w // 2, h // 2), interpolation=INTER_LINEAR, n_runs=5)
         results[f"resize_image_2d/{tag}_to_half"] = t
 
