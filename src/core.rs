@@ -4,16 +4,144 @@
 //! over tiled images and combining results.
 
 use candle_core::{DType, Tensor};
-use ndarray::{s, Array4};
+use ndarray::{s, Array2, Array4};
+use serde::Serialize;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::error::{CellposeError, Result};
-use crate::network::Transformer;
+use crate::network::{Transformer, TransformerForwardTiming};
 use crate::transforms;
 
 /// Progress callback: receives (tiles_completed, total_tiles).
 pub type ProgressFn = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
+/// Optional timing counters for `run_net` backend profiling.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RunNetTiming {
+    pub resize_s: f64,
+    pub total_s: f64,
+    pub total_tiles: usize,
+    pub tile_batches: usize,
+    pub prepare_tiles_s: f64,
+    pub tensor_upload_s: f64,
+    pub forward_s: f64,
+    pub pred_download_s: f64,
+    pub style_download_s: f64,
+    pub average_tiles_s: f64,
+    pub network: TransformerForwardTiming,
+}
+
+/// Backend-neutral output from one batch of network tiles.
+///
+/// `predictions` has shape `(batch, nout, tile_h, tile_w)` and `styles` has
+/// shape `(batch, style_dim)`.
+#[derive(Debug)]
+pub struct InferenceBatchOutput {
+    pub predictions: Array4<f32>,
+    pub styles: Array2<f32>,
+}
+
+/// Minimal inference contract used by Cellpose tiling and postprocessing.
+pub trait InferenceNetwork {
+    /// Number of prediction channels emitted per tile.
+    fn output_channels(&self) -> usize;
+
+    /// Run one batch of already padded channel-first tiles.
+    fn forward_tiles(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<InferenceBatchOutput>;
+}
+
+impl InferenceNetwork for Transformer {
+    fn output_channels(&self) -> usize {
+        self.config.nout
+    }
+
+    fn forward_tiles(
+        &self,
+        tiles: &Array4<f32>,
+        mut timing: Option<&mut RunNetTiming>,
+    ) -> Result<InferenceBatchOutput> {
+        let (batch_n, nchan, tile_h, tile_w) = tiles.dim();
+        let model_dtype = self.w2_dtype();
+        let device = self.device();
+
+        let t0 = Instant::now();
+        let data: Vec<f32> = tiles.iter().copied().collect();
+        let batch_tensor = Tensor::from_vec(data, (batch_n, nchan, tile_h, tile_w), device)
+            .map_err(|e| CellposeError::Model(e.to_string()))?
+            .to_dtype(model_dtype)
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        if timing.is_some() {
+            batch_tensor
+                .device()
+                .synchronize()
+                .map_err(|e| CellposeError::Model(e.to_string()))?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.tensor_upload_s += t0.elapsed().as_secs_f64();
+            t.tile_batches += 1;
+        }
+
+        let t0 = Instant::now();
+        let (pred, style) = self
+            .forward_with_timing(&batch_tensor, timing.as_deref_mut().map(|t| &mut t.network))
+            .map_err(|e| CellposeError::Inference(e.to_string()))?;
+        if timing.is_some() {
+            pred.device()
+                .synchronize()
+                .map_err(|e| CellposeError::Inference(e.to_string()))?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.forward_s += t0.elapsed().as_secs_f64();
+        }
+
+        let t0 = Instant::now();
+        let pred_f32 = if model_dtype != DType::F32 {
+            pred.to_dtype(DType::F32)
+                .map_err(|e| CellposeError::Model(e.to_string()))?
+        } else {
+            pred
+        };
+        let (out_b, out_nout, out_h, out_w) = pred_f32
+            .dims4()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let pred_data: Vec<f32> = pred_f32
+            .flatten_all()
+            .map_err(|e| CellposeError::Model(e.to_string()))?
+            .to_vec1()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let predictions = Array4::from_shape_vec((out_b, out_nout, out_h, out_w), pred_data)
+            .map_err(|e| CellposeError::Shape(e.to_string()))?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.pred_download_s += t0.elapsed().as_secs_f64();
+        }
+
+        let t0 = Instant::now();
+        let (style_b, style_dim) = style
+            .dims2()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let style_data: Vec<f32> = style
+            .flatten_all()
+            .map_err(|e| CellposeError::Model(e.to_string()))?
+            .to_vec1()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let styles = Array2::from_shape_vec((style_b, style_dim), style_data)
+            .map_err(|e| CellposeError::Shape(e.to_string()))?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.style_download_s += t0.elapsed().as_secs_f64();
+        }
+
+        Ok(InferenceBatchOutput {
+            predictions,
+            styles,
+        })
+    }
+}
 
 /// Device selection for compute operations.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,12 +170,21 @@ impl std::fmt::Display for Device {
 impl Device {
     /// Convert to a candle Device.
     pub fn to_candle(&self) -> candle_core::Device {
+        self.try_to_candle().unwrap_or(candle_core::Device::Cpu)
+    }
+
+    /// Convert to a candle Device, preserving accelerator initialization errors.
+    pub fn try_to_candle(&self) -> Result<candle_core::Device> {
         match self {
-            Device::Cpu => candle_core::Device::Cpu,
-            Device::Cuda(ordinal) => {
-                candle_core::Device::cuda_if_available(*ordinal).unwrap_or(candle_core::Device::Cpu)
-            }
-            Device::Metal => candle_core::Device::new_metal(0).unwrap_or(candle_core::Device::Cpu),
+            Device::Cpu => Ok(candle_core::Device::Cpu),
+            Device::Cuda(ordinal) => candle_core::Device::new_cuda(*ordinal).map_err(|e| {
+                CellposeError::Compute(format!(
+                    "failed to initialize CUDA device {}: {}",
+                    ordinal, e
+                ))
+            }),
+            Device::Metal => candle_core::Device::new_metal(0)
+                .map_err(|e| CellposeError::Compute(format!("failed to initialize Metal: {}", e))),
         }
     }
 
@@ -71,6 +208,53 @@ impl Device {
     pub fn metal_is_available() -> bool {
         candle_core::utils::metal_is_available()
     }
+
+    /// Return the CUDA compute capability as `major * 10 + minor`, e.g. 75 for sm_75.
+    pub fn cuda_compute_capability(ordinal: usize) -> Option<usize> {
+        if let Ok(cap) = std::env::var("CUDA_COMPUTE_CAP") {
+            return parse_compute_capability(&cap);
+        }
+
+        let output = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=compute_cap", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        stdout
+            .lines()
+            .nth(ordinal)
+            .and_then(parse_compute_capability)
+    }
+
+    /// Whether this device can execute BF16 kernels used by Candle reliably.
+    pub fn supports_bfloat16(&self) -> bool {
+        match self {
+            Device::Cpu => false,
+            Device::Cuda(ordinal) => Self::cuda_compute_capability(*ordinal)
+                .map(|cap| cap >= 80)
+                .unwrap_or(false),
+            Device::Metal => true,
+        }
+    }
+}
+
+fn parse_compute_capability(value: &str) -> Option<usize> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some((major, minor)) = trimmed.split_once('.') {
+        let major = major.trim().parse::<usize>().ok()?;
+        let minor = minor.trim().parse::<usize>().ok()?;
+        return Some(major * 10 + minor);
+    }
+
+    trimmed.parse::<usize>().ok()
 }
 
 /// Rust snake_case equivalent of Python `use_gpu`.
@@ -81,10 +265,7 @@ pub fn use_gpu(gpu_number: usize, use_torch: bool) -> Result<bool> {
         ));
     }
 
-    Ok(matches!(
-        Device::Cuda(gpu_number).to_candle(),
-        candle_core::Device::Cuda(_)
-    ) || matches!(Device::Metal.to_candle(), candle_core::Device::Metal(_)))
+    Ok(Device::Cuda(gpu_number).try_to_candle().is_ok() || Device::Metal.try_to_candle().is_ok())
 }
 
 /// Rust snake_case equivalent of Python `assign_device`.
@@ -111,9 +292,10 @@ pub fn assign_device(use_torch: bool, gpu: bool, device: &str) -> Result<(Device
         let ordinal = device.parse::<usize>().map_err(|e| {
             CellposeError::Compute(format!("invalid gpu device {:?}: {}", device, e))
         })?;
-        if Device::cuda_is_available() {
-            Ok((Device::Cuda(ordinal), true))
-        } else if Device::metal_is_available() {
+        let cuda = Device::Cuda(ordinal);
+        if Device::cuda_is_available() && cuda.try_to_candle().is_ok() {
+            Ok((cuda, true))
+        } else if Device::metal_is_available() && Device::Metal.try_to_candle().is_ok() {
             Ok((Device::Metal, true))
         } else {
             Ok((Device::Cpu, false))
@@ -134,7 +316,7 @@ pub fn assign_device(use_torch: bool, gpu: bool, device: &str) -> Result<(Device
 /// # Returns
 /// * `(yf, styles)` where yf is (Lz, Ly, Lx, nout) and styles is (Lz, 256)
 pub fn run_net(
-    net: &Transformer,
+    net: &impl InferenceNetwork,
     imgi: &Array4<f32>, // (Lz, Ly, Lx, nchan)
     batch_size: usize,
     augment: bool,
@@ -151,7 +333,7 @@ pub fn run_net(
 /// padding/tiling. The existing `run_net` wrapper is kept for callers that
 /// already resized their input.
 pub fn run_net_with_resize(
-    net: &Transformer,
+    net: &impl InferenceNetwork,
     imgi: &Array4<f32>,
     batch_size: usize,
     augment: bool,
@@ -173,7 +355,7 @@ pub fn run_net_with_resize(
 
 /// Like Python `run_net(..., rsz=...)`, with an optional progress callback.
 pub fn run_net_with_resize_and_progress(
-    net: &Transformer,
+    net: &impl InferenceNetwork,
     imgi: &Array4<f32>,
     batch_size: usize,
     augment: bool,
@@ -182,8 +364,37 @@ pub fn run_net_with_resize_and_progress(
     rsz: Option<[f32; 2]>,
     progress: Option<&ProgressFn>,
 ) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    run_net_with_resize_progress_and_timing(
+        net,
+        imgi,
+        batch_size,
+        augment,
+        tile_overlap,
+        bsize,
+        rsz,
+        progress,
+        None,
+    )
+}
+
+/// Like `run_net_with_resize_and_progress`, with optional timing counters.
+pub fn run_net_with_resize_progress_and_timing(
+    net: &impl InferenceNetwork,
+    imgi: &Array4<f32>,
+    batch_size: usize,
+    augment: bool,
+    tile_overlap: f64,
+    bsize: usize,
+    rsz: Option<[f32; 2]>,
+    progress: Option<&ProgressFn>,
+    mut timing: Option<&mut RunNetTiming>,
+) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    let t0 = Instant::now();
     let imgi = resize_run_net_input(imgi, rsz);
-    run_net_with_progress(
+    if let Some(t) = timing.as_deref_mut() {
+        t.resize_s += t0.elapsed().as_secs_f64();
+    }
+    run_net_with_progress_and_timing(
         net,
         &imgi,
         batch_size,
@@ -191,13 +402,37 @@ pub fn run_net_with_resize_and_progress(
         tile_overlap,
         bsize,
         progress,
+        timing,
+    )
+}
+
+/// Like `run_net_with_progress`, with optional timing counters.
+pub fn run_net_with_progress_and_timing(
+    net: &impl InferenceNetwork,
+    imgi: &Array4<f32>, // (Lz, Ly, Lx, nchan)
+    batch_size: usize,
+    augment: bool,
+    tile_overlap: f64,
+    bsize: usize,
+    progress: Option<&ProgressFn>,
+    timing: Option<&mut RunNetTiming>,
+) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    run_net_impl(
+        net,
+        imgi,
+        batch_size,
+        augment,
+        tile_overlap,
+        bsize,
+        progress,
+        timing,
     )
 }
 
 /// Like `run_net`, but with an optional progress callback.
 /// The callback receives (tiles_completed_so_far, total_tiles_across_all_slices).
 pub fn run_net_with_progress(
-    net: &Transformer,
+    net: &impl InferenceNetwork,
     imgi: &Array4<f32>, // (Lz, Ly, Lx, nchan)
     batch_size: usize,
     augment: bool,
@@ -205,9 +440,31 @@ pub fn run_net_with_progress(
     bsize: usize,
     progress: Option<&ProgressFn>,
 ) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    run_net_impl(
+        net,
+        imgi,
+        batch_size,
+        augment,
+        tile_overlap,
+        bsize,
+        progress,
+        None,
+    )
+}
+
+fn run_net_impl<N: InferenceNetwork + ?Sized>(
+    net: &N,
+    imgi: &Array4<f32>, // (Lz, Ly, Lx, nchan)
+    batch_size: usize,
+    augment: bool,
+    tile_overlap: f64,
+    bsize: usize,
+    progress: Option<&ProgressFn>,
+    mut timing: Option<&mut RunNetTiming>,
+) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
+    let total_start = Instant::now();
     let (lz, ly, lx, nchan) = imgi.dim();
-    let nout = net.config.nout;
-    let device = net.device();
+    let nout = net.output_channels();
     let (ypad1, ypad2, xpad1, xpad2) = transforms::get_pad_yx(ly, lx, 16, 1, Some([bsize, bsize]));
 
     // Pre-compute total tile count for progress reporting
@@ -230,6 +487,9 @@ pub fn run_net_with_progress(
         let (ny, nx, _, _, _) = t.img.dim();
         ny * nx * lz
     };
+    if let Some(t) = timing.as_deref_mut() {
+        t.total_tiles += total_tiles;
+    }
     let mut tiles_done: usize = 0;
 
     let mut yf = Array4::<f32>::zeros((lz, ly, lx, nout));
@@ -244,6 +504,7 @@ pub fn run_net_with_progress(
     let nimgs = run_net_images_per_iteration(batch_size, ntiles);
 
     for z_start in (0..lz).step_by(nimgs) {
+        let t0 = Instant::now();
         let z_end = (z_start + nimgs).min(lz);
         let nz = z_end - z_start;
         let mut all_tiles = ndarray::Array4::<f32>::zeros((ntiles * nz, nchan, tile_h, tile_w));
@@ -271,10 +532,13 @@ pub fn run_net_with_progress(
                 .assign(&flat_tiles);
             tilings.push(tiles);
         }
+        if let Some(t) = timing.as_deref_mut() {
+            t.prepare_tiles_s += t0.elapsed().as_secs_f64();
+        }
 
         // Process tiles in batches
         let mut tile_outputs = Array4::<f32>::zeros((ntiles * nz, nout, tile_h, tile_w));
-        let mut batch_style = ndarray::Array2::<f32>::zeros((ntiles * nz, 256));
+        let mut batch_style = Array2::<f32>::zeros((ntiles * nz, 256));
 
         // Pad tiles to bsize if smaller (needed for pos_embed compatibility)
         let needs_pad = tile_h < bsize || tile_w < bsize;
@@ -285,76 +549,63 @@ pub fn run_net_with_progress(
             let batch_end = (batch_start + batch_size).min(ntiles * nz);
             let batch_n = batch_end - batch_start;
 
-            // Detect model dtype from network weights
-            let model_dtype = net.w2_dtype();
-
-            // Convert batch to candle tensor, padding to bsize if needed
-            let (batch_tensor, net_h, net_w) = if needs_pad {
+            let t0 = Instant::now();
+            let batch_tiles = if needs_pad {
                 let mut padded = ndarray::Array4::<f32>::zeros((batch_n, nchan, pad_h, pad_w));
                 for i in 0..batch_n {
                     padded
                         .slice_mut(s![i, .., ..tile_h, ..tile_w])
                         .assign(&all_tiles.slice(s![batch_start + i, .., .., ..]));
                 }
-                let vec: Vec<f32> = padded.iter().cloned().collect();
-                let t = Tensor::from_vec(vec, (batch_n, nchan, pad_h, pad_w), device)
-                    .map_err(|e| CellposeError::Model(e.to_string()))?
-                    .to_dtype(model_dtype)
-                    .map_err(|e| CellposeError::Model(e.to_string()))?;
-                (t, pad_h, pad_w)
+                padded
             } else {
-                let batch_data = all_tiles
+                all_tiles
                     .slice(s![batch_start..batch_end, .., .., ..])
-                    .to_owned();
-                let vec: Vec<f32> = batch_data.iter().cloned().collect();
-                let t = Tensor::from_vec(vec, (batch_n, nchan, tile_h, tile_w), device)
-                    .map_err(|e| CellposeError::Model(e.to_string()))?
-                    .to_dtype(model_dtype)
-                    .map_err(|e| CellposeError::Model(e.to_string()))?;
-                (t, tile_h, tile_w)
+                    .to_owned()
             };
+            if let Some(t) = timing.as_deref_mut() {
+                t.prepare_tiles_s += t0.elapsed().as_secs_f64();
+            }
 
-            // Forward pass
-            let (pred, style) = net
-                .forward(&batch_tensor)
-                .map_err(|e| CellposeError::Inference(e.to_string()))?;
-
-            // Cast back to f32 if model uses fp16, then copy to tile_outputs
-            let pred_f32 = if model_dtype != DType::F32 {
-                pred.to_dtype(DType::F32)
-                    .map_err(|e| CellposeError::Model(e.to_string()))?
+            let batch_output = net.forward_tiles(&batch_tiles, timing.as_deref_mut())?;
+            let pred_shape = batch_output.predictions.dim();
+            let expected_pred_shape = if needs_pad {
+                (batch_n, nout, pad_h, pad_w)
             } else {
-                pred
+                (batch_n, nout, tile_h, tile_w)
             };
-            let pred_data: Vec<f32> = pred_f32
-                .flatten_all()
-                .map_err(|e| CellposeError::Model(e.to_string()))?
-                .to_vec1()
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
-            let pred_arr =
-                ndarray::Array4::from_shape_vec((batch_n, nout, net_h, net_w), pred_data)
-                    .map_err(|e| CellposeError::Shape(e.to_string()))?;
+            if pred_shape != expected_pred_shape {
+                return Err(CellposeError::Shape(format!(
+                    "backend returned prediction shape {:?}, expected {:?}",
+                    pred_shape, expected_pred_shape
+                )));
+            }
+            let style_shape = batch_output.styles.dim();
+            if style_shape != (batch_n, 256) {
+                return Err(CellposeError::Shape(format!(
+                    "backend returned style shape {:?}, expected {:?}",
+                    style_shape,
+                    (batch_n, 256)
+                )));
+            }
 
             if needs_pad {
                 tile_outputs
                     .slice_mut(s![batch_start..batch_end, .., .., ..])
-                    .assign(&pred_arr.slice(s![.., .., ..tile_h, ..tile_w]));
+                    .assign(
+                        &batch_output
+                            .predictions
+                            .slice(s![.., .., ..tile_h, ..tile_w]),
+                    );
             } else {
                 tile_outputs
                     .slice_mut(s![batch_start..batch_end, .., .., ..])
-                    .assign(&pred_arr);
+                    .assign(&batch_output.predictions);
             }
 
-            let style_data: Vec<f32> = style
-                .flatten_all()
-                .map_err(|e| CellposeError::Model(e.to_string()))?
-                .to_vec1()
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
-            let style_arr = ndarray::Array2::from_shape_vec((batch_n, 256), style_data)
-                .map_err(|e| CellposeError::Shape(e.to_string()))?;
             batch_style
                 .slice_mut(s![batch_start..batch_end, ..])
-                .assign(&style_arr);
+                .assign(&batch_output.styles);
 
             tiles_done += batch_n;
             if let Some(cb) = &progress {
@@ -362,6 +613,7 @@ pub fn run_net_with_progress(
             }
         }
 
+        let t0 = Instant::now();
         for (i, z) in (z_start..z_end).enumerate() {
             let tiles = &tilings[i];
             let mut image_outputs = tile_outputs
@@ -396,12 +648,18 @@ pub fn run_net_with_progress(
                 }
             }
         }
+        if let Some(t) = timing.as_deref_mut() {
+            t.average_tiles_s += t0.elapsed().as_secs_f64();
+        }
 
         // Python allocates `styles` but leaves the style accumulation commented
         // out in this path, so the public return stays zero-filled.
         let _ = &batch_style;
     }
 
+    if let Some(t) = timing.as_deref_mut() {
+        t.total_s += total_start.elapsed().as_secs_f64();
+    }
     Ok((yf, styles))
 }
 
@@ -444,7 +702,7 @@ fn scaled_run_net_len(len: usize, scale: f32) -> usize {
 /// # Returns
 /// * `(yf, styles)` where yf is (Lz, Ly, Lx, 4) with channels [dZ, dY, dX, cellprob]
 pub fn run_3d(
-    net: &Transformer,
+    net: &impl InferenceNetwork,
     imgs: &Array4<f32>, // (Lz, Ly, Lx, nchan)
     batch_size: usize,
     augment: bool,
@@ -456,7 +714,7 @@ pub fn run_3d(
 
 /// Like `run_3d`, but with an optional progress callback.
 pub fn run_3d_with_progress(
-    net: &Transformer,
+    net: &impl InferenceNetwork,
     imgs: &Array4<f32>, // (Lz, Ly, Lx, nchan)
     batch_size: usize,
     augment: bool,
@@ -466,7 +724,7 @@ pub fn run_3d_with_progress(
 ) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
     let (lz, ly, lx, nchan) = imgs.dim();
     let (flow_y_channel, flow_x_channel, cellprob_channel) =
-        run_3d_plane_output_channels(net.config.nout)?;
+        run_3d_plane_output_channels(net.output_channels())?;
 
     // Output: (Lz, Ly, Lx, 4) — channels are [dZ, dY, dX, cellprob]
     let mut yf = Array4::<f32>::zeros((lz, ly, lx, 4));
@@ -569,10 +827,56 @@ fn run_3d_plane_output_channels(nout: usize) -> Result<(usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        assign_device, resize_run_net_input, run_3d_plane_output_channels,
-        run_net_images_per_iteration, use_gpu, Device,
+        assign_device, parse_compute_capability, resize_run_net_input,
+        run_3d_plane_output_channels, run_net_images_per_iteration, run_net_impl, use_gpu, Device,
+        InferenceBatchOutput, InferenceNetwork, RunNetTiming,
     };
-    use ndarray::Array4;
+    use crate::error::Result;
+    use ndarray::{Array2, Array4};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeBackend {
+        nout: usize,
+        calls: AtomicUsize,
+        bad_style_shape: bool,
+    }
+
+    impl FakeBackend {
+        fn new(nout: usize) -> Self {
+            Self {
+                nout,
+                calls: AtomicUsize::new(0),
+                bad_style_shape: false,
+            }
+        }
+    }
+
+    impl InferenceNetwork for FakeBackend {
+        fn output_channels(&self) -> usize {
+            self.nout
+        }
+
+        fn forward_tiles(
+            &self,
+            tiles: &Array4<f32>,
+            timing: Option<&mut RunNetTiming>,
+        ) -> Result<InferenceBatchOutput> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let (batch, _channels, tile_h, tile_w) = tiles.dim();
+            if let Some(t) = timing {
+                t.tile_batches += 1;
+            }
+            let styles = if self.bad_style_shape {
+                Array2::<f32>::zeros((batch, 128))
+            } else {
+                Array2::<f32>::zeros((batch, 256))
+            };
+            Ok(InferenceBatchOutput {
+                predictions: Array4::<f32>::zeros((batch, self.nout, tile_h, tile_w)),
+                styles,
+            })
+        }
+    }
 
     #[test]
     fn assign_device_returns_python_style_device_and_gpu_flag() {
@@ -584,6 +888,14 @@ mod tests {
     #[test]
     fn use_gpu_rejects_non_torch_parity_mode() {
         assert!(use_gpu(0, false).is_err());
+    }
+
+    #[test]
+    fn parse_cuda_compute_capability_accepts_nvidia_smi_and_env_forms() {
+        assert_eq!(parse_compute_capability("7.5"), Some(75));
+        assert_eq!(parse_compute_capability("75"), Some(75));
+        assert_eq!(parse_compute_capability(" 8.9 "), Some(89));
+        assert_eq!(parse_compute_capability(""), None);
     }
 
     #[test]
@@ -619,5 +931,32 @@ mod tests {
         assert_eq!(run_net_images_per_iteration(8, 1), 8);
         assert_eq!(run_net_images_per_iteration(8, 4), 2);
         assert_eq!(run_net_images_per_iteration(8, 9), 1);
+    }
+
+    #[test]
+    fn run_net_impl_accepts_backend_neutral_tile_forwarder() {
+        let img = Array4::<f32>::zeros((1, 8, 8, 3));
+        let backend = FakeBackend::new(3);
+        let mut timing = RunNetTiming::default();
+
+        let (yf, styles) =
+            run_net_impl(&backend, &img, 4, false, 0.1, 16, None, Some(&mut timing)).unwrap();
+
+        assert_eq!(yf.dim(), (1, 8, 8, 3));
+        assert_eq!(styles.dim(), (1, 256));
+        assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(timing.tile_batches, 1);
+    }
+
+    #[test]
+    fn run_net_impl_rejects_backend_style_shape_mismatch() {
+        let img = Array4::<f32>::zeros((1, 8, 8, 3));
+        let backend = FakeBackend {
+            bad_style_shape: true,
+            ..FakeBackend::new(3)
+        };
+
+        let err = run_net_impl(&backend, &img, 4, false, 0.1, 16, None, None).unwrap_err();
+        assert!(err.to_string().contains("backend returned style shape"));
     }
 }

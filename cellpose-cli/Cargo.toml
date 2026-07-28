@@ -14,6 +14,10 @@ default = []
 cuda = ["cellpose/cuda"]
 metal = ["cellpose/metal"]
 accelerate = ["cellpose/accelerate"]
+burn = ["cellpose/burn"]
+burn-cuda = ["cellpose/burn-cuda"]
+burn-ndarray = ["cellpose/burn-ndarray"]
+burn-wgpu = ["cellpose/burn-wgpu"]
 
 [dependencies]
 cellpose = { path = ".." }

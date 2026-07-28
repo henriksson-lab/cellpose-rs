@@ -1093,7 +1093,7 @@ fn train_seg_inner(
     device: &core::Device,
     save_dir: &Path,
 ) -> Result<TrainSegResult> {
-    let candle_device = device.to_candle();
+    let candle_device = device.try_to_candle()?;
     let net_config = TransformerConfig::default();
     let n_train = train_source.len();
 

@@ -6,9 +6,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use candle_core::{DType, Tensor};
 use ndarray::{s, Array1, Array2, Array3, Array4, ArrayD, Dimension, IxDyn};
+use serde::Serialize;
 
 use crate::error::{CellposeError, Result};
 
@@ -26,6 +28,27 @@ pub struct ComputeMasksResult2D {
 pub struct ComputeMasksResult3D {
     pub masks: Array3<i32>,
     pub final_pixel_locations: Array4<f32>,
+}
+
+/// Optional timing counters for 2D mask extraction.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ComputeMasksTiming {
+    pub total_s: f64,
+    pub threshold_pixels_s: f64,
+    pub mask_flows_s: f64,
+    pub build_indices_s: f64,
+    pub follow_flows_s: f64,
+    pub final_locations_s: f64,
+    pub final_indices_s: f64,
+    pub get_masks_s: f64,
+    pub flow_error_qc_s: f64,
+    pub flow_error_masks_to_flows_s: f64,
+    pub flow_error_accumulate_s: f64,
+    pub flow_error_remove_s: f64,
+    pub min_size_cleanup_s: f64,
+    pub foreground_pixels: usize,
+    pub initial_masks: i32,
+    pub final_masks: i32,
 }
 
 /// Options for Python-compatible `labels_to_flows`.
@@ -98,6 +121,30 @@ pub fn compute_masks_with_final_pixels(
     min_size: i32,
     max_size_fraction: f32,
 ) -> Result<ComputeMasksResult2D> {
+    compute_masks_with_final_pixels_and_timing(
+        d_p,
+        cellprob,
+        niter,
+        cellprob_threshold,
+        flow_threshold,
+        min_size,
+        max_size_fraction,
+        None,
+    )
+}
+
+/// Compute 2D masks and retain internal final pixel locations, with optional timing.
+pub fn compute_masks_with_final_pixels_and_timing(
+    d_p: &Array3<f32>,
+    cellprob: &Array2<f32>,
+    niter: usize,
+    cellprob_threshold: f32,
+    flow_threshold: f32,
+    min_size: i32,
+    max_size_fraction: f32,
+    mut timing: Option<&mut ComputeMasksTiming>,
+) -> Result<ComputeMasksResult2D> {
+    let total_start = Instant::now();
     let (h, w) = (cellprob.nrows(), cellprob.ncols());
 
     if d_p.shape() != [2, h, w] {
@@ -110,6 +157,7 @@ pub fn compute_masks_with_final_pixels(
     }
 
     // Find pixels above the cell probability threshold.
+    let t0 = Instant::now();
     let mut inds_y: Vec<usize> = Vec::new();
     let mut inds_x: Vec<usize> = Vec::new();
     for y in 0..h {
@@ -120,8 +168,15 @@ pub fn compute_masks_with_final_pixels(
             }
         }
     }
+    if let Some(t) = timing.as_deref_mut() {
+        t.threshold_pixels_s += t0.elapsed().as_secs_f64();
+        t.foreground_pixels += inds_y.len();
+    }
 
     if inds_y.is_empty() {
+        if let Some(t) = timing.as_deref_mut() {
+            t.total_s += total_start.elapsed().as_secs_f64();
+        }
         return Ok(ComputeMasksResult2D {
             masks: Array2::<i32>::zeros((h, w)),
             final_pixel_locations: Array3::<f32>::zeros((2, h, w)),
@@ -130,6 +185,7 @@ pub fn compute_masks_with_final_pixels(
 
     // Mask the flow field: zero out flow for sub-threshold pixels and divide by 5
     // (matches Python: dP * (cellprob > thresh) / 5)
+    let t0 = Instant::now();
     let mut d_p_masked = d_p.clone();
     for y in 0..h {
         for x in 0..w {
@@ -142,21 +198,39 @@ pub fn compute_masks_with_final_pixels(
             }
         }
     }
+    if let Some(t) = timing.as_deref_mut() {
+        t.mask_flows_s += t0.elapsed().as_secs_f64();
+    }
 
     // Euler integration: follow flows to convergence points
+    let t0 = Instant::now();
     let inds: Vec<(usize, usize)> = inds_y
         .iter()
         .zip(inds_x.iter())
         .map(|(&y, &x)| (y, x))
         .collect();
+    if let Some(t) = timing.as_deref_mut() {
+        t.build_indices_s += t0.elapsed().as_secs_f64();
+    }
+
+    let t0 = Instant::now();
     let p_final = follow_flows(&d_p_masked, &inds, niter);
+    if let Some(t) = timing.as_deref_mut() {
+        t.follow_flows_s += t0.elapsed().as_secs_f64();
+    }
+
+    let t0 = Instant::now();
     let mut final_pixel_locations = Array3::<f32>::zeros((2, h, w));
     for (i, &(y, x)) in inds.iter().enumerate() {
         final_pixel_locations[[0, y, x]] = p_final[[i, 0]];
         final_pixel_locations[[1, y, x]] = p_final[[i, 1]];
     }
+    if let Some(t) = timing.as_deref_mut() {
+        t.final_locations_s += t0.elapsed().as_secs_f64();
+    }
 
     // Convert final positions to integer pixel coordinates
+    let t0 = Instant::now();
     let n = inds.len();
     let mut p_int_y = Vec::with_capacity(n);
     let mut p_int_x = Vec::with_capacity(n);
@@ -165,16 +239,40 @@ pub fn compute_masks_with_final_pixels(
         p_int_y.push(py);
         p_int_x.push(px);
     }
+    if let Some(t) = timing.as_deref_mut() {
+        t.final_indices_s += t0.elapsed().as_secs_f64();
+    }
 
     // Histogram-based mask generation
+    let t0 = Instant::now();
     let mut mask = get_masks(&p_int_y, &p_int_x, &inds, (h, w), max_size_fraction);
+    if let Some(t) = timing.as_deref_mut() {
+        t.get_masks_s += t0.elapsed().as_secs_f64();
+        t.initial_masks = mask_max(&mask);
+    }
 
     // Flow-error quality control
     if flow_threshold > 0.0 && mask_max(&mask) > 0 {
-        mask = remove_bad_flow_masks(&mask, d_p, flow_threshold);
+        let t0 = Instant::now();
+        if let Some(t) = timing.as_deref_mut() {
+            mask = remove_bad_flow_masks_with_timing(&mask, d_p, flow_threshold, Some(t));
+        } else {
+            mask = remove_bad_flow_masks(&mask, d_p, flow_threshold);
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.flow_error_qc_s += t0.elapsed().as_secs_f64();
+        }
     }
     if min_size > 0 {
+        let t0 = Instant::now();
         mask = crate::utils::fill_holes_and_remove_small_masks(&mask, min_size);
+        if let Some(t) = timing.as_deref_mut() {
+            t.min_size_cleanup_s += t0.elapsed().as_secs_f64();
+        }
+    }
+    if let Some(t) = timing.as_deref_mut() {
+        t.final_masks = mask_max(&mask);
+        t.total_s += total_start.elapsed().as_secs_f64();
     }
 
     Ok(ComputeMasksResult2D {
@@ -223,8 +321,7 @@ pub fn compute_masks_with_final_pixels_gpu(
     max_size_fraction: f32,
     device: &candle_core::Device,
 ) -> Result<ComputeMasksResult2D> {
-    let _ = device;
-    compute_masks_with_final_pixels(
+    compute_masks_with_final_pixels_gpu_and_timing(
         d_p,
         cellprob,
         niter,
@@ -232,6 +329,33 @@ pub fn compute_masks_with_final_pixels_gpu(
         flow_threshold,
         min_size,
         max_size_fraction,
+        device,
+        None,
+    )
+}
+
+/// Compatibility wrapper for `compute_masks_with_final_pixels`, with optional timing.
+pub fn compute_masks_with_final_pixels_gpu_and_timing(
+    d_p: &Array3<f32>,
+    cellprob: &Array2<f32>,
+    niter: usize,
+    cellprob_threshold: f32,
+    flow_threshold: f32,
+    min_size: i32,
+    max_size_fraction: f32,
+    device: &candle_core::Device,
+    timing: Option<&mut ComputeMasksTiming>,
+) -> Result<ComputeMasksResult2D> {
+    let _ = device;
+    compute_masks_with_final_pixels_and_timing(
+        d_p,
+        cellprob,
+        niter,
+        cellprob_threshold,
+        flow_threshold,
+        min_size,
+        max_size_fraction,
+        timing,
     )
 }
 
@@ -862,26 +986,38 @@ fn masks_to_flows_with_niter(masks: &Array2<i32>, niter: Option<usize>) -> Resul
         is_neighbor.push(valid);
     }
 
-    // Build a spatial lookup: padded coords → pixel index
-    let mut coord_to_idx: HashMap<(usize, usize), usize> = HashMap::with_capacity(n_pix);
+    // Build a dense spatial lookup: padded coords → pixel index.
+    // This replaces millions of small HashMap lookups in the hot QC path.
+    const INVALID: usize = usize::MAX;
+    let mut coord_to_idx = vec![INVALID; ly * lx];
     for i in 0..n_pix {
-        coord_to_idx.insert((pix_y[i], pix_x[i]), i);
+        coord_to_idx[pix_y[i] * lx + pix_x[i]] = i;
     }
 
-    // Precompute neighbor indices as direct usize indices (no HashMap during diffusion)
-    // For each pixel, store up to 9 neighbor indices. Use usize::MAX as sentinel for invalid.
-    const INVALID: usize = usize::MAX;
+    // Precompute neighbor indices as direct usize indices (no HashMap during diffusion).
+    // `nb_indices` follows Python's `isneighbor` mask for diffusion, while
+    // `grad_indices` intentionally does not: Python computes final gradients
+    // from `T[neighbors]` without applying `isneighbor`, so adjacent labels may
+    // contribute their heat values at boundaries.
     let mut nb_indices: Vec<[usize; 9]> = Vec::with_capacity(n_pix);
+    let mut grad_indices: Vec<[usize; 9]> = Vec::with_capacity(n_pix);
     for i in 0..n_pix {
         let mut indices = [INVALID; 9];
+        let mut grad = [INVALID; 9];
         for k in 0..9 {
+            let (ny, nx) = neighbors_yx[i][k];
+            let idx = coord_to_idx[ny * lx + nx];
+            if idx != INVALID {
+                grad[k] = idx;
+            }
             if is_neighbor[i][k] {
-                if let Some(&idx) = coord_to_idx.get(&neighbors_yx[i][k]) {
+                if idx != INVALID {
                     indices[k] = idx;
                 }
             }
         }
         nb_indices.push(indices);
+        grad_indices.push(grad);
     }
 
     // Diffusion: iterate heat from centers
@@ -892,7 +1028,8 @@ fn masks_to_flows_with_niter(masks: &Array2<i32>, niter: Option<usize>) -> Resul
     for c in &centers {
         let py = c.0 + 1; // padding offset
         let px = c.1 + 1;
-        if let Some(&idx) = coord_to_idx.get(&(py, px)) {
+        let idx = coord_to_idx[py * lx + px];
+        if idx != INVALID {
             med_indices.push(idx);
         }
     }
@@ -936,7 +1073,7 @@ fn masks_to_flows_with_niter(masks: &Array2<i32>, niter: Option<usize>) -> Resul
     for i in 0..n_pix {
         let y = pix_y[i];
         let x = pix_x[i];
-        let nbs = &nb_indices[i];
+        let nbs = &grad_indices[i];
 
         let t_down = if nbs[2] != INVALID { t[nbs[2]] } else { 0.0 };
         let t_up = if nbs[1] != INVALID { t[nbs[1]] } else { 0.0 };
@@ -1028,6 +1165,7 @@ fn masks_to_flows_3d_with_niter(masks: &Array3<i32>, niter: Option<usize>) -> Re
 
     const INVALID: usize = usize::MAX;
     let mut nb_indices = vec![[INVALID; 7]; n_pix];
+    let mut grad_indices = vec![[INVALID; 7]; n_pix];
     for i in 0..n_pix {
         let z0 = pix_z[i] as i32;
         let y0 = pix_y[i] as i32;
@@ -1039,6 +1177,9 @@ fn masks_to_flows_3d_with_niter(masks: &Array3<i32>, niter: Option<usize>) -> Re
             let nx = x0 + dx;
             if nz >= 0 && nz < lz as i32 && ny >= 0 && ny < ly as i32 && nx >= 0 && nx < lx as i32 {
                 let pos = (nz as usize, ny as usize, nx as usize);
+                if let Some(&idx) = coord_to_idx.get(&pos) {
+                    grad_indices[i][k] = idx;
+                }
                 if padded[pos] == m0 {
                     if let Some(&idx) = coord_to_idx.get(&pos) {
                         nb_indices[i][k] = idx;
@@ -1125,9 +1266,12 @@ fn masks_to_flows_3d_with_niter(masks: &Array3<i32>, niter: Option<usize>) -> Re
             continue;
         }
 
-        let dz = value_at_idx(&t_src, nb_indices[i][1]) - value_at_idx(&t_src, nb_indices[i][2]);
-        let dy = value_at_idx(&t_src, nb_indices[i][3]) - value_at_idx(&t_src, nb_indices[i][4]);
-        let dx = value_at_idx(&t_src, nb_indices[i][5]) - value_at_idx(&t_src, nb_indices[i][6]);
+        let dz =
+            value_at_idx(&t_src, grad_indices[i][1]) - value_at_idx(&t_src, grad_indices[i][2]);
+        let dy =
+            value_at_idx(&t_src, grad_indices[i][3]) - value_at_idx(&t_src, grad_indices[i][4]);
+        let dx =
+            value_at_idx(&t_src, grad_indices[i][5]) - value_at_idx(&t_src, grad_indices[i][6]);
         let mag = (dz * dz + dy * dy + dx * dx).sqrt() + 1e-60;
         result[[0, pz - 1, py - 1, px - 1]] = (dz / mag) as f32;
         result[[1, pz - 1, py - 1, px - 1]] = (dy / mag) as f32;
@@ -1162,6 +1306,14 @@ pub fn flow_error(
     masks: &Array2<i32>,
     d_p_net: &Array3<f32>,
 ) -> Result<(Array1<f32>, Array3<f32>)> {
+    flow_error_with_timing(masks, d_p_net, None)
+}
+
+fn flow_error_with_timing(
+    masks: &Array2<i32>,
+    d_p_net: &Array3<f32>,
+    mut timing: Option<&mut ComputeMasksTiming>,
+) -> Result<(Array1<f32>, Array3<f32>)> {
     let (h, w) = (masks.nrows(), masks.ncols());
     if d_p_net.shape() != [2, h, w] {
         return Err(CellposeError::Shape(
@@ -1169,7 +1321,12 @@ pub fn flow_error(
         ));
     }
 
+    let t0 = Instant::now();
     let d_p_masks = masks_to_flows(masks)?;
+    if let Some(t) = timing.as_deref_mut() {
+        t.flow_error_masks_to_flows_s += t0.elapsed().as_secs_f64();
+    }
+
     let n_masks = mask_max(masks) as usize;
     let mut errors = Array1::<f32>::zeros(n_masks);
 
@@ -1177,18 +1334,62 @@ pub fn flow_error(
         return Ok((errors, d_p_masks));
     }
 
-    // Accumulate per-mask mean squared error
+    let t0 = Instant::now();
+    use rayon::prelude::*;
+
+    let mut sums = vec![0.0f64; n_masks];
     let mut counts = vec![0usize; n_masks];
 
-    for y in 0..h {
-        for x in 0..w {
-            let m = masks[[y, x]];
-            if m > 0 {
-                let idx = (m - 1) as usize;
-                counts[idx] += 1;
-                for c in 0..2 {
-                    let diff = d_p_masks[[c, y, x]] - d_p_net[[c, y, x]] / 5.0;
-                    errors[idx] += diff * diff;
+    let mask_slice = masks.as_slice_memory_order();
+    let d_p_masks_slice = d_p_masks.as_slice_memory_order();
+    let d_p_net_slice = d_p_net.as_slice_memory_order();
+
+    if let (Some(mask_slice), Some(d_p_masks_slice), Some(d_p_net_slice)) =
+        (mask_slice, d_p_masks_slice, d_p_net_slice)
+    {
+        let row_partials: Vec<(Vec<f64>, Vec<usize>)> = mask_slice
+            .par_chunks(w)
+            .enumerate()
+            .map(|(y, mask_row)| {
+                let mut local_sums = vec![0.0f64; n_masks];
+                let mut local_counts = vec![0usize; n_masks];
+                let row_offset = y * w;
+                let chan_offset = h * w;
+
+                for x in 0..w {
+                    let m = mask_row[x];
+                    if m > 0 {
+                        let idx = (m - 1) as usize;
+                        local_counts[idx] += 1;
+                        let pixel = row_offset + x;
+                        let dy = d_p_masks_slice[pixel] - d_p_net_slice[pixel] / 5.0;
+                        let dx = d_p_masks_slice[chan_offset + pixel]
+                            - d_p_net_slice[chan_offset + pixel] / 5.0;
+                        local_sums[idx] += (dy * dy + dx * dx) as f64;
+                    }
+                }
+
+                (local_sums, local_counts)
+            })
+            .collect();
+
+        for (local_sums, local_counts) in row_partials {
+            for i in 0..n_masks {
+                sums[i] += local_sums[i];
+                counts[i] += local_counts[i];
+            }
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let m = masks[[y, x]];
+                if m > 0 {
+                    let idx = (m - 1) as usize;
+                    counts[idx] += 1;
+                    for c in 0..2 {
+                        let diff = d_p_masks[[c, y, x]] - d_p_net[[c, y, x]] / 5.0;
+                        sums[idx] += (diff * diff) as f64;
+                    }
                 }
             }
         }
@@ -1196,8 +1397,11 @@ pub fn flow_error(
 
     for i in 0..n_masks {
         if counts[i] > 0 {
-            errors[i] /= counts[i] as f32;
+            errors[i] = (sums[i] / counts[i] as f64) as f32;
         }
+    }
+    if let Some(t) = timing.as_deref_mut() {
+        t.flow_error_accumulate_s += t0.elapsed().as_secs_f64();
     }
 
     Ok((errors, d_p_masks))
@@ -1211,7 +1415,16 @@ pub fn remove_bad_flow_masks(
     d_p: &Array3<f32>,
     threshold: f32,
 ) -> Array2<i32> {
-    let (errors, _) = match flow_error(masks, d_p) {
+    remove_bad_flow_masks_with_timing(masks, d_p, threshold, None)
+}
+
+fn remove_bad_flow_masks_with_timing(
+    masks: &Array2<i32>,
+    d_p: &Array3<f32>,
+    threshold: f32,
+    mut timing: Option<&mut ComputeMasksTiming>,
+) -> Array2<i32> {
+    let (errors, _) = match flow_error_with_timing(masks, d_p, timing.as_deref_mut()) {
         Ok(v) => v,
         Err(_) => return masks.clone(),
     };
@@ -1227,15 +1440,43 @@ pub fn remove_bad_flow_masks(
         return masks.clone();
     }
 
-    let bad_set: std::collections::HashSet<i32> = bad.into_iter().collect();
+    let t0 = Instant::now();
+    let mut bad_labels = vec![false; errors.len() + 1];
+    for label in bad {
+        bad_labels[label as usize] = true;
+    }
+
+    use rayon::prelude::*;
     let (h, w) = (masks.nrows(), masks.ncols());
-    let mut out = masks.clone();
-    for y in 0..h {
-        for x in 0..w {
-            if bad_set.contains(&out[[y, x]]) {
-                out[[y, x]] = 0;
-            }
-        }
+    let out_data: Vec<i32> = if let Some(mask_slice) = masks.as_slice_memory_order() {
+        mask_slice
+            .par_iter()
+            .map(|&m| {
+                if m > 0 && bad_labels.get(m as usize).copied().unwrap_or(false) {
+                    0
+                } else {
+                    m
+                }
+            })
+            .collect()
+    } else {
+        masks
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|m| {
+                if m > 0 && bad_labels.get(m as usize).copied().unwrap_or(false) {
+                    0
+                } else {
+                    m
+                }
+            })
+            .collect()
+    };
+    let out = Array2::from_shape_vec((h, w), out_data).unwrap_or_else(|_| masks.clone());
+    if let Some(t) = timing {
+        t.flow_error_remove_s += t0.elapsed().as_secs_f64();
     }
     out
 }
@@ -1252,6 +1493,8 @@ pub fn remove_bad_flow_masks(
 /// # Returns
 /// Array of shape `(n_points, 2)` with final `(y, x)` positions.
 pub fn steps_interp(d_p: &Array3<f32>, inds: &[(usize, usize)], niter: usize) -> Array2<f32> {
+    use rayon::prelude::*;
+
     let n = inds.len();
     let h = d_p.shape()[1];
     let w = d_p.shape()[2];
@@ -1268,16 +1511,19 @@ pub fn steps_interp(d_p: &Array3<f32>, inds: &[(usize, usize)], niter: usize) ->
     // Here we work in pixel coordinates directly and just do bilinear interpolation.
 
     for _t in 0..niter {
-        for i in 0..n {
-            let y = pos_y[i];
-            let x = pos_x[i];
+        pos_y
+            .par_iter_mut()
+            .zip(pos_x.par_iter_mut())
+            .for_each(|(pos_y_i, pos_x_i)| {
+                let y = *pos_y_i;
+                let x = *pos_x_i;
 
-            let dy = grid_sample_align_corners_false_2d(d_p, 0, y, x, h, w);
-            let dx = grid_sample_align_corners_false_2d(d_p, 1, y, x, h, w);
+                let dy = grid_sample_align_corners_false_2d(d_p, 0, y, x, h, w);
+                let dx = grid_sample_align_corners_false_2d(d_p, 1, y, x, h, w);
 
-            pos_y[i] = (y + dy).clamp(0.0, h_f - 1.0);
-            pos_x[i] = (x + dx).clamp(0.0, w_f - 1.0);
-        }
+                *pos_y_i = (y + dy).clamp(0.0, h_f - 1.0);
+                *pos_x_i = (x + dx).clamp(0.0, w_f - 1.0);
+            });
     }
 
     let mut result = Array2::<f32>::zeros((n, 2));
@@ -2581,6 +2827,20 @@ mod tests {
         let mag = (dy * dy + dx * dx).sqrt();
         // Center flow magnitude should be relatively small
         assert!(mag < 0.5, "center flow magnitude = {} should be small", mag);
+    }
+
+    #[test]
+    fn test_masks_to_flows_gradient_matches_python_across_touching_labels() {
+        let masks =
+            Array2::from_shape_vec((3, 4), vec![1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2]).unwrap();
+
+        let flows = masks_to_flows_with_niter(&masks, Some(6)).unwrap();
+        assert!((flows[[0, 0, 0]] - 0.7728456).abs() < 1e-6);
+        assert!((flows[[1, 0, 0]] - 0.6345941).abs() < 1e-6);
+        assert!((flows[[1, 1, 0]] - 1.0).abs() < 1e-6);
+        assert!((flows[[1, 1, 3]] + 1.0).abs() < 1e-6);
+        assert!((flows[[0, 2, 3]] + 0.7728456).abs() < 1e-6);
+        assert!((flows[[1, 2, 3]] + 0.6345941).abs() < 1e-6);
     }
 
     #[test]

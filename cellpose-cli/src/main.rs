@@ -1,10 +1,27 @@
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use indicatif::{ProgressBar, ProgressStyle};
 use ndarray::{Array2, Array3};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Backend {
+    Auto,
+    Candle,
+    Burn,
+}
+
+impl From<Backend> for cellpose::InferenceBackend {
+    fn from(value: Backend) -> Self {
+        match value {
+            Backend::Auto => Self::Auto,
+            Backend::Candle => Self::Candle,
+            Backend::Burn => Self::Burn,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "cellpose", version, about = "Cell and nucleus segmentation")]
@@ -17,6 +34,10 @@ struct Cli {
     /// Which GPU device to use (integer for CUDA, "mps" for Apple Metal)
     #[arg(long = "gpu_device", alias = "gpu-device", default_value = "0")]
     gpu_device: String,
+
+    /// Inference backend to use
+    #[arg(long, value_enum, default_value_t = Backend::Auto)]
+    backend: Backend,
 
     // ── Input ────────────────────────────────────────────────────────
     /// Folder containing images to segment
@@ -972,14 +993,24 @@ fn main() {
     }
     eprintln!("Device: {}", device);
 
+    let backend = match cellpose::InferenceBackend::from(cli.backend).resolve() {
+        Ok(backend) => backend,
+        Err(e) => {
+            eprintln!("Error selecting backend: {}", e);
+            std::process::exit(1);
+        }
+    };
+    eprintln!("Backend: {:?}", backend);
+
     // ── Load model ───────────────────────────────────────────────────
     eprintln!("Loading model from {} ...", model_path.display());
     let t0 = Instant::now();
-    let model = match cellpose::CellposeModel::new_with_dtype(
+    let model = match cellpose::CellposeModel::new_with_backend(
         &model_path,
         device.clone(),
         None,
         !cli.no_bfloat16,
+        backend,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -1516,7 +1547,7 @@ fn exclude_edge_masks(masks: &Array2<i32>) -> Array2<i32> {
 mod tests {
     use super::{
         get_arg_parser, output_suffix, parse_file_list, parse_probability_values, realpath_like,
-        resolve_pretrained_model_name, validate_cli_mode, Cli,
+        resolve_pretrained_model_name, validate_cli_mode, Backend, Cli,
     };
     use clap::Parser;
     use std::path::{Path, PathBuf};
@@ -1531,6 +1562,9 @@ mod tests {
         assert!(command
             .get_arguments()
             .any(|arg| arg.get_long() == Some("save_mpl")));
+        assert!(command
+            .get_arguments()
+            .any(|arg| arg.get_long() == Some("backend")));
     }
 
     #[test]
@@ -1556,6 +1590,8 @@ mod tests {
             "--transformer",
             "--batch_size",
             "11",
+            "--backend",
+            "candle",
             "--cellprob_threshold",
             "0.25",
             "--flow_threshold",
@@ -1611,6 +1647,7 @@ mod tests {
         assert!(cli.chan2_restore);
         assert!(cli.transformer);
         assert_eq!(cli.batch_size, 11);
+        assert_eq!(cli.backend, Backend::Candle);
         assert_eq!(cli.cellprob_threshold, 0.25);
         assert_eq!(cli.flow_threshold, 0.0);
         assert_eq!(cli.norm_percentile.as_deref(), Some(&[2.0, 98.0][..]));
@@ -1645,11 +1682,20 @@ mod tests {
         assert_eq!(cli.bsize, 256);
         assert_eq!(cli.tile_overlap, 0.1);
         assert_eq!(cli.pretrained_model.as_deref(), Some("cpsam"));
+        assert_eq!(cli.backend, Backend::Auto);
         assert_eq!(cli.flow_threshold, 0.4);
         assert_eq!(cli.cellprob_threshold, 0.0);
         assert_eq!(cli.min_size, 15);
         assert_eq!(cli.niter, 0);
         assert_eq!(cli.diameter, None);
+    }
+
+    #[test]
+    fn backend_accepts_burn_for_future_feature_gating() {
+        let cli = Cli::try_parse_from(["cellpose", "--image_path", "img.tif", "--backend", "burn"])
+            .expect("backend values should parse before runtime support checks");
+
+        assert_eq!(cli.backend, Backend::Burn);
     }
 
     #[test]

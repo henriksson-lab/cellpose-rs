@@ -2,6 +2,7 @@
 
 Rust translation of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
 
+* 2026-06-28: vendored candle with 3d support
 * 2026-06-27: each file passes 2 audits. real data testing still needed though
 * 2026-06-25: Proper audit is ongoing
 
@@ -62,6 +63,12 @@ cargo build --release
 
 # CUDA GPU build (requires CUDA toolkit 12+)
 cargo build --release --features cuda
+
+# CUDA 12.8 runtime used for local Quadro RTX 5000 validation
+export CUDA_ROOT=/usr/local/cuda-12.8
+export CUDA_COMPUTE_CAP=75
+export PATH="$CUDA_ROOT/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_ROOT/lib64:${LD_LIBRARY_PATH:-}"
 
 # Apple Metal GPU build (macOS only)
 cargo build --release --features metal
@@ -249,9 +256,38 @@ cellpose --dir /path/to/stacks --do_3d --save_tif
 # Adjust thresholds
 cellpose --dir /path/to/images --flow_threshold 0.4 --cellprob_threshold 0.0 --min_size 15
 
-# Use GPU (requires CUDA build)
-cellpose --dir /path/to/images --use_gpu --save_png
+# Use GPU (requires CUDA build and matching CUDA runtime libraries)
+cellpose --dir /path/to/images --use_gpu --backend auto --save_png
 ```
+
+`--backend auto` and `--backend candle` currently select the Candle backend.
+`--backend burn` selects the feature-gated Burn prototype when the crate is
+built with an executable Burn backend feature. The same selector is available
+from Rust as `cellpose::InferenceBackend`.
+
+The Burn prototype is available for backend development:
+
+```bash
+cargo test --features burn-ndarray burn_backend
+cargo test -p cellpose-cli --features burn backend_accepts_burn_for_future_feature_gating
+```
+
+This verifies Burn weight staging, tensor conversion, and the executable
+ndarray prototype. `burn_backend::BurnCpsamModel` implements the shared
+`InferenceNetwork` contract, and Burn model construction uses the same
+backend-neutral CP-SAM checkpoint index as the Candle loader.
+
+Additional compile-checked Burn backend feature sets are available:
+
+```bash
+cargo check --features burn-cuda --all-targets
+cargo check --features burn-wgpu --all-targets
+cargo check --features burn-ndarray --all-targets
+```
+
+On the Quadro RTX 5000 / CUDA 12.8 test machine, the real-checkpoint Burn CUDA
+prototype runs but is much slower than Candle CUDA, so Candle remains the
+recommended GPU backend for normal inference.
 
 ## Project structure
 
@@ -281,14 +317,85 @@ orig-cellpose/       # Original Python cellpose (reference)
 
 ## Benchmarks
 
-Tested on a 512x512 RGB cell image (143 cells detected), ViT-L backbone, single image, `--diameter 30`:
+Current inference benchmark for `demodata/demo_images/img00.png`, CP-SAM,
+single image, `--diameter 30`, Quadro RTX 5000:
 
-| Device | Model load | Inference | Speedup |
-|--------|-----------|-----------|---------|
-| CPU (Xeon Gold 6138 @ 2.0 GHz) | 1.1s | 248s | 1x |
-| CUDA (Quadro RTX 5000 16 GB) | 0.4s | 45s | 5.5x |
+| Implementation | Cells | Inference | Peak RSS |
+| --- | ---: | ---: | ---: |
+| Python Cellpose / PyTorch CUDA | 222 | 1.45s warm | 2,057,472 KB |
+| Rust / patched Candle CUDA | 222 | 2.58s timed / 2.63s warm throughput | 1,471,540 KB |
 
-Inference time includes tiling, normalization, network forward pass, flow dynamics, and mask computation. First CUDA run may be slower due to kernel JIT compilation.
+On `img00.png`-`img04.png`, Rust/Candle CUDA preserves the Python cell counts
+exactly and currently measures `9.36s` throughput-only vs `5.09s` for
+Python/PyTorch CUDA (`1.84x`). The remaining broad-batch gap is mainly SAM
+encoder tile throughput, with flow-error QC diffusion the largest remaining
+postprocessing cost.
+
+Inference time includes tiling, normalization, network forward pass, flow
+dynamics, and mask computation. CUDA builds must load the same CUDA runtime
+libraries they were built against; on the validation machine this required
+`LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64:$LD_LIBRARY_PATH`. If CUDA is
+requested directly through the Rust API and cannot initialize, model creation
+now returns the CUDA initialization error instead of silently falling back to
+CPU.
+
+This repository carries a local `[patch.crates-io]` copy of
+`candle-transformers 0.8.4` with Candle SAM's absolute positional embedding add
+changed from same-shape `+` to `broadcast_add`, enabling batched encoder
+execution for CP-SAM tiles.
+
+On the validated Quadro RTX 5000 (`sm75`), Rust uses F32 execution even when
+Python-compatible bfloat16 mode is requested because BF16 is not supported on
+that GPU generation.
+
+For benchmark throughput runs without internal profiling synchronization:
+
+```bash
+make bench-inference-rust BENCH_RUST_EXTRA_ARGS=--no-timing
+```
+
+For the current five-image Cellpose parity set:
+
+```bash
+make bench-inference-rust BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1
+make bench-inference-python BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1
+```
+
+To compare saved Rust and Python benchmark JSON files against the current
+speed/RSS/parity gates:
+
+```bash
+make compare-inference-benchmarks
+```
+
+For mask-overlap parity, export masks from each implementation and compare with
+explicit IoU gates:
+
+```bash
+make bench-inference-demo5-mask-parity
+```
+
+The target above expands to:
+
+```bash
+make bench-inference-rust BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1 \
+  BENCH_MASK_OUT_DIR=benchmark-results/masks/rust-demo5 \
+  BENCH_RUST_JSON=benchmark-results/rust-candle-demo5-mask-parity.json
+make bench-inference-python BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1 \
+  BENCH_MASK_OUT_DIR=benchmark-results/masks/python-demo5 \
+  BENCH_PYTHON_JSON=benchmark-results/python-pytorch-demo5-mask-parity.json
+make compare-inference-benchmarks \
+  BENCH_RUST_JSON=benchmark-results/rust-candle-demo5-mask-parity.json \
+  BENCH_PYTHON_JSON=benchmark-results/python-pytorch-demo5-mask-parity.json \
+  BENCH_MIN_FOREGROUND_IOU=1.0 BENCH_MIN_MEAN_BEST_IOU=1.0
+```
+
+For local CUDA validation, including actual CUDA model placement, the `sm75`
+F32 dtype policy, and the `img00.png` 222-cell baseline:
+
+```bash
+make test-cuda-inference
+```
 
 ## Roadmap
 

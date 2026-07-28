@@ -2,6 +2,8 @@ pub mod error;
 pub mod io;
 pub mod transforms;
 
+#[cfg(feature = "burn")]
+pub mod burn_backend;
 pub mod core;
 pub mod dynamics;
 pub mod models;
@@ -13,12 +15,12 @@ pub mod utils;
 pub mod metrics;
 pub mod train;
 
-pub use core::ProgressFn;
+pub use core::{InferenceBatchOutput, InferenceNetwork, ProgressFn};
 pub use error::{CellposeError, Result};
 pub use models::{
     as_python_eval_batch, cache_cpsam_model_path, get_user_models, model_list_path, model_path,
-    CellposeModel, CellposeModelOptions, EvalOutput, EvalParams, PythonEvalBatch, PythonEvalFlow,
-    PythonEvalFlows,
+    CellposeModel, CellposeModelOptions, EvalOutput, EvalParams, InferenceBackend, PythonEvalBatch,
+    PythonEvalFlow, PythonEvalFlows,
 };
 pub use network::{Backbone, CPnetBioImageIO, CpnetBioImageIo, Transformer, TransformerConfig};
 pub use train::{
@@ -39,8 +41,8 @@ mod tests {
         move_axis, move_min_dim, normalize99, normalize99_downsample, normalize99_tile,
         normalize_img, pad_image_nd, random_rotate_and_resize, resize_image, resize_safe,
         smooth_sharpen_img, taper_mask, unaugment_tiles, update_axis, CellposeModel,
-        CellposeModelOptions, EvalParams, NormalizeParams, PadImageNd, RandomRotateAndResizeParams,
-        Result, Tiles,
+        CellposeModelOptions, EvalParams, InferenceBackend, InferenceNetwork, NormalizeParams,
+        PadImageNd, RandomRotateAndResizeParams, Result, Tiles,
     };
     use crate::core::Device;
     use ndarray::{Array2, Array3, Array4, Array5, ArrayD};
@@ -72,6 +74,9 @@ mod tests {
         let _: fn() -> Result<Vec<String>> = get_user_models;
         let _ = as_python_eval_batch;
         let _ = CellposeModelOptions::default();
+        let _ = InferenceBackend::Auto;
+        fn assert_inference_network<T: InferenceNetwork>() {}
+        assert_inference_network::<crate::network::Transformer>();
         let _: fn(Device, Option<crate::network::TransformerConfig>) -> Result<CellposeModel> =
             CellposeModel::new_default;
     }

@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::time::Instant;
 
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Module, VarBuilder};
 use candle_transformers::models::segment_anything::image_encoder::ImageEncoderViT;
+use serde::Serialize;
 
 /// ViT backbone variant.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +60,82 @@ pub struct TransformerConfig {
     pub rdrop: f32,
 }
 
+/// Backend-neutral description of the CP-SAM checkpoint tensors this port uses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CpSamWeightManifest {
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+impl CpSamWeightManifest {
+    pub fn from_config(config: &TransformerConfig) -> Self {
+        Self {
+            required: cp_sam_required_weight_names(config),
+            optional: vec!["diam_labels".to_string(), "diam_mean".to_string()],
+        }
+    }
+
+    pub fn missing_from_var_builder(&self, vb: &VarBuilder<'_>) -> Vec<String> {
+        self.required
+            .iter()
+            .filter(|name| !vb.contains_tensor(name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Lightweight checkpoint tensor metadata, independent of a concrete backend.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointTensorInfo {
+    /// Logical CP-SAM key used by this crate after prefix normalization.
+    pub name: String,
+    /// Original key in the checkpoint file.
+    pub source_name: String,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub contiguous: bool,
+}
+
+/// Backend-neutral index of a CP-SAM checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CpSamCheckpointIndex {
+    pub tensors: HashMap<String, CheckpointTensorInfo>,
+    pub format: String,
+}
+
+impl CpSamCheckpointIndex {
+    pub fn tensor(&self, name: &str) -> Option<&CheckpointTensorInfo> {
+        self.tensors.get(name)
+    }
+
+    pub fn validate_manifest(&self, config: &TransformerConfig) -> Result<CpSamWeightManifest> {
+        let manifest = CpSamWeightManifest::from_config(config);
+        let missing: Vec<_> = manifest
+            .required
+            .iter()
+            .filter(|name| !self.tensors.contains_key(*name))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            candle_core::bail!(
+                "CP-SAM checkpoint is missing {} required tensor(s): {}",
+                missing.len(),
+                missing.join(", ")
+            );
+        }
+        Ok(manifest)
+    }
+}
+
+/// Owned F32 tensor data loaded from a CP-SAM checkpoint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedCheckpointTensor {
+    pub name: String,
+    pub source_name: String,
+    pub shape: Vec<usize>,
+    pub data: Vec<f32>,
+}
+
 impl Default for TransformerConfig {
     fn default() -> Self {
         Self {
@@ -100,6 +178,18 @@ pub type CPnetBioImageIO = Transformer;
 
 /// Rust-style spelling of Python `CPnetBioImageIO`.
 pub type CpnetBioImageIo = CPnetBioImageIO;
+
+/// Optional timing counters for `Transformer::forward`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TransformerForwardTiming {
+    pub total_s: f64,
+    pub samples: usize,
+    pub encoder_s: f64,
+    pub readout_s: f64,
+    pub deconv_s: f64,
+    pub concat_s: f64,
+    pub style_alloc_s: f64,
+}
 
 impl Transformer {
     /// Create a new Cellpose-SAM transformer.
@@ -190,38 +280,78 @@ impl Transformer {
     /// Input:  (batch, 3, H, W)
     /// Output: ((batch, nout, H, W), (batch, 256)) — predictions and style vector
     pub fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.forward_with_timing(x, None)
+    }
+
+    /// Directly run the underlying Candle SAM encoder on a full input batch.
+    ///
+    /// This is intentionally excluded from the normal inference path. It exists
+    /// so backend probes can keep the current per-sample workaround honest.
+    #[doc(hidden)]
+    pub fn probe_batched_encoder_forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.encoder.forward(x)
+    }
+
+    /// Like `forward`, with optional stage timing for backend profiling.
+    pub fn forward_with_timing(
+        &self,
+        x: &Tensor,
+        mut timing: Option<&mut TransformerForwardTiming>,
+    ) -> Result<(Tensor, Tensor)> {
+        let total_start = Instant::now();
         let (b, _c, _h, _w) = x.dims4()?;
-
-        // Process each sample individually to avoid pos_embed broadcast issues
-        // in candle's SAM encoder, then concatenate results.
-        let ps = self.config.ps;
-
-        let mut preds = Vec::with_capacity(b);
-        for i in 0..b {
-            let xi = x.narrow(0, i, 1)?;
-
-            // Encoder: (1, 3, H, W) → (1, 256, H/ps, W/ps)
-            let enc = self.encoder.forward(&xi)?;
-
-            // Readout: Conv2d → (1, nout*ps², H/ps, W/ps)
-            let x1 = self.out.forward(&enc)?;
-
-            // Transpose convolution with W2: → (1, nout, H, W)
-            let x1 = x1.conv_transpose2d(
-                &self.w2, 0,  // padding
-                0,  // output_padding
-                ps, // stride
-                1,  // dilation
-            )?;
-
-            preds.push(x1);
+        if let Some(t) = timing.as_deref_mut() {
+            t.samples += b;
         }
 
-        let x1 = Tensor::cat(&preds, 0)?;
+        let ps = self.config.ps;
+
+        // Encoder: (B, 3, H, W) -> (B, 256, H/ps, W/ps)
+        let t0 = Instant::now();
+        let enc = self.encoder.forward(x)?;
+        if timing.is_some() {
+            synchronize_tensor(&enc)?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.encoder_s += t0.elapsed().as_secs_f64();
+        }
+
+        // Readout: Conv2d -> (B, nout*ps^2, H/ps, W/ps)
+        let t0 = Instant::now();
+        let x1 = self.out.forward(&enc)?;
+        if timing.is_some() {
+            synchronize_tensor(&x1)?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.readout_s += t0.elapsed().as_secs_f64();
+        }
+
+        // Transpose convolution with W2: -> (B, nout, H, W)
+        let t0 = Instant::now();
+        let x1 = x1.conv_transpose2d(
+            &self.w2, 0,  // padding
+            0,  // output_padding
+            ps, // stride
+            1,  // dilation
+        )?;
+        if timing.is_some() {
+            synchronize_tensor(&x1)?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.deconv_s += t0.elapsed().as_secs_f64();
+        }
 
         // Style vector: zeros for backward compatibility
         let device = x.device();
+        let t0 = Instant::now();
         let style = Tensor::zeros((b, 256), DType::F32, device)?;
+        if timing.is_some() {
+            synchronize_tensor(&style)?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.style_alloc_s += t0.elapsed().as_secs_f64();
+            t.total_s += total_start.elapsed().as_secs_f64();
+        }
 
         Ok((x1, style))
     }
@@ -245,6 +375,10 @@ impl Transformer {
     pub fn execution_dtype(&self) -> DType {
         self.execution_dtype
     }
+}
+
+fn synchronize_tensor(tensor: &Tensor) -> Result<()> {
+    tensor.device().synchronize()
 }
 
 /// Load a Cellpose-SAM model from a .pth or .safetensors file.
@@ -280,6 +414,7 @@ pub fn load_model_with_dtype(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
+    inspect_cp_sam_checkpoint(path, config)?;
 
     // Load weights in their native precision first. Cellpose's canonical
     // CP-SAM file is a PyTorch checkpoint named "cpsam" with no extension.
@@ -289,6 +424,7 @@ pub fn load_model_with_dtype(
     };
 
     let vb = normalize_cellpose_weight_names(vb)?;
+    validate_cp_sam_weight_manifest(&vb, config)?;
 
     let vb = if execution_dtype != DType::F32 {
         vb.to_dtype(execution_dtype)
@@ -317,6 +453,236 @@ fn normalize_cellpose_weight_names<'a>(vb: VarBuilder<'a>) -> Result<VarBuilder<
     match (vb.contains_tensor("W2"), vb.contains_tensor("module.W2")) {
         (true, _) => Ok(vb),
         (false, true) => Ok(vb.rename_f(|name| format!("module.{name}"))),
+        (false, false) => candle_core::bail!(
+            "This model does not appear to be a CP4 model. CP3 models are not compatible with CP4."
+        ),
+    }
+}
+
+pub fn cp_sam_required_weight_names(config: &TransformerConfig) -> Vec<String> {
+    let bb = config.backbone;
+    let mut names = vec![
+        "encoder.patch_embed.proj.weight".to_string(),
+        "encoder.patch_embed.proj.bias".to_string(),
+        "encoder.pos_embed".to_string(),
+        "encoder.neck.0.weight".to_string(),
+        "encoder.neck.1.weight".to_string(),
+        "encoder.neck.1.bias".to_string(),
+        "encoder.neck.2.weight".to_string(),
+        "encoder.neck.3.weight".to_string(),
+        "encoder.neck.3.bias".to_string(),
+        "out.weight".to_string(),
+        "out.bias".to_string(),
+        "W2".to_string(),
+    ];
+
+    for i in 0..bb.depth() {
+        let block = format!("encoder.blocks.{i}");
+        names.extend([
+            format!("{block}.norm1.weight"),
+            format!("{block}.norm1.bias"),
+            format!("{block}.attn.qkv.weight"),
+            format!("{block}.attn.qkv.bias"),
+            format!("{block}.attn.proj.weight"),
+            format!("{block}.attn.proj.bias"),
+            format!("{block}.attn.rel_pos_h"),
+            format!("{block}.attn.rel_pos_w"),
+            format!("{block}.norm2.weight"),
+            format!("{block}.norm2.bias"),
+            format!("{block}.mlp.lin1.weight"),
+            format!("{block}.mlp.lin1.bias"),
+            format!("{block}.mlp.lin2.weight"),
+            format!("{block}.mlp.lin2.bias"),
+        ]);
+    }
+
+    names
+}
+
+pub fn validate_cp_sam_weight_manifest(
+    vb: &VarBuilder<'_>,
+    config: &TransformerConfig,
+) -> Result<CpSamWeightManifest> {
+    let manifest = CpSamWeightManifest::from_config(config);
+    let missing = manifest.missing_from_var_builder(vb);
+    if !missing.is_empty() {
+        candle_core::bail!(
+            "CP-SAM checkpoint is missing {} required tensor(s): {}",
+            missing.len(),
+            missing.join(", ")
+        );
+    }
+    Ok(manifest)
+}
+
+pub fn inspect_cp_sam_checkpoint(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+) -> Result<CpSamCheckpointIndex> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut index = match ext.as_str() {
+        "" | "pth" | "pt" => inspect_pth_checkpoint(path)?,
+        _ => inspect_safetensors_checkpoint(path)?,
+    };
+    normalize_checkpoint_index_names(&mut index)?;
+    index.validate_manifest(config)?;
+    Ok(index)
+}
+
+pub fn load_cp_sam_checkpoint_tensor_f32(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+    name: &str,
+) -> Result<OwnedCheckpointTensor> {
+    let index = inspect_cp_sam_checkpoint(path, config)?;
+    load_cp_sam_checkpoint_tensor_from_index(path, config, &index, name)
+}
+
+pub fn load_cp_sam_required_checkpoint_tensors_f32(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+) -> Result<HashMap<String, OwnedCheckpointTensor>> {
+    let index = inspect_cp_sam_checkpoint(path, config)?;
+    let manifest = CpSamWeightManifest::from_config(config);
+    manifest
+        .required
+        .iter()
+        .map(|name| {
+            load_cp_sam_checkpoint_tensor_from_index(path, config, &index, name)
+                .map(|tensor| (name.clone(), tensor))
+        })
+        .collect()
+}
+
+fn load_cp_sam_checkpoint_tensor_from_index(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+    index: &CpSamCheckpointIndex,
+    name: &str,
+) -> Result<OwnedCheckpointTensor> {
+    let info = index
+        .tensor(name)
+        .ok_or_else(|| candle_core::Error::msg(format!("missing CP-SAM tensor {name}")))?;
+    let tensor = load_checkpoint_tensor_by_source_name(path, &index.format, info)?;
+    let tensor = maybe_interpolate_rel_pos(name, tensor, config)?.to_dtype(DType::F32)?;
+    let shape = tensor.dims().to_vec();
+    let data = tensor
+        .flatten_all()?
+        .to_vec1::<f32>()
+        .map_err(|err| candle_core::Error::msg(format!("while reading tensor {name}: {err}")))?;
+
+    Ok(OwnedCheckpointTensor {
+        name: name.to_string(),
+        source_name: info.source_name.clone(),
+        shape,
+        data,
+    })
+}
+
+fn load_checkpoint_tensor_by_source_name(
+    path: &std::path::Path,
+    format: &str,
+    info: &CheckpointTensorInfo,
+) -> Result<Tensor> {
+    match format {
+        "pth" => {
+            let pth = candle_core::pickle::PthTensors::new(path, None)?;
+            match pth.get(&info.source_name) {
+                Ok(Some(tensor)) => Ok(tensor),
+                Ok(None) => candle_core::bail!("missing tensor {}", info.source_name),
+                Err(err) if err.to_string().contains("non-contiguous tensors") => {
+                    let tensor_info =
+                        pth.tensor_infos().get(&info.source_name).ok_or_else(|| {
+                            candle_core::Error::msg(format!(
+                                "missing tensor metadata {}",
+                                info.source_name
+                            ))
+                        })?;
+                    read_strided_f32_tensor(path, tensor_info)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        "safetensors" => unsafe { candle_core::safetensors::MmapedSafetensors::new(path)? }
+            .load(&info.source_name, &Device::Cpu),
+        other => candle_core::bail!("unsupported checkpoint format {other}"),
+    }
+}
+
+fn inspect_pth_checkpoint(path: &std::path::Path) -> Result<CpSamCheckpointIndex> {
+    let pth = candle_core::pickle::PthTensors::new(path, None)?;
+    let tensors = pth
+        .tensor_infos()
+        .values()
+        .map(|info| {
+            (
+                info.name.clone(),
+                CheckpointTensorInfo {
+                    name: info.name.clone(),
+                    source_name: info.name.clone(),
+                    dtype: format!("{:?}", info.dtype),
+                    shape: info.layout.dims().to_vec(),
+                    contiguous: info.layout.is_contiguous() || info.layout.is_fortran_contiguous(),
+                },
+            )
+        })
+        .collect();
+    Ok(CpSamCheckpointIndex {
+        tensors,
+        format: "pth".to_string(),
+    })
+}
+
+fn inspect_safetensors_checkpoint(path: &std::path::Path) -> Result<CpSamCheckpointIndex> {
+    let tensors = unsafe { candle_core::safetensors::MmapedSafetensors::new(path)? }
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| {
+            (
+                name.clone(),
+                CheckpointTensorInfo {
+                    name: name.clone(),
+                    source_name: name,
+                    dtype: format!("{:?}", view.dtype()),
+                    shape: view.shape().to_vec(),
+                    contiguous: true,
+                },
+            )
+        })
+        .collect();
+    Ok(CpSamCheckpointIndex {
+        tensors,
+        format: "safetensors".to_string(),
+    })
+}
+
+fn normalize_checkpoint_index_names(index: &mut CpSamCheckpointIndex) -> Result<()> {
+    match (
+        index.tensors.contains_key("W2"),
+        index.tensors.contains_key("module.W2"),
+    ) {
+        (true, _) => Ok(()),
+        (false, true) => {
+            index.tensors = index
+                .tensors
+                .values()
+                .cloned()
+                .map(|mut info| {
+                    let logical_name = info
+                        .source_name
+                        .strip_prefix("module.")
+                        .unwrap_or(&info.source_name)
+                        .to_string();
+                    info.name = logical_name.clone();
+                    (logical_name, info)
+                })
+                .collect();
+            Ok(())
+        }
         (false, false) => candle_core::bail!(
             "This model does not appear to be a CP4 model. CP3 models are not compatible with CP4."
         ),
@@ -609,6 +975,123 @@ mod tests {
         };
 
         assert!(err.contains("does not appear to be a CP4 model"));
+    }
+
+    #[test]
+    fn cp_sam_weight_manifest_matches_vitl_expected_key_count() {
+        let cfg = TransformerConfig::default();
+        let manifest = CpSamWeightManifest::from_config(&cfg);
+
+        assert_eq!(manifest.required.len(), 12 + Backbone::VitL.depth() * 14);
+        assert!(manifest
+            .required
+            .contains(&"encoder.patch_embed.proj.weight".to_string()));
+        assert!(manifest
+            .required
+            .contains(&"encoder.blocks.23.attn.rel_pos_w".to_string()));
+        assert!(manifest.required.contains(&"W2".to_string()));
+        assert_eq!(
+            manifest.optional,
+            vec!["diam_labels".to_string(), "diam_mean".to_string()]
+        );
+    }
+
+    #[test]
+    fn cp_sam_weight_manifest_validates_required_keys() {
+        let device = Device::Cpu;
+        let cfg = TransformerConfig {
+            backbone: Backbone::VitB,
+            ..Default::default()
+        };
+        let mut tensors = HashMap::new();
+        for name in cp_sam_required_weight_names(&cfg) {
+            tensors.insert(name, Tensor::zeros((1,), DType::F32, &device).unwrap());
+        }
+
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let manifest = validate_cp_sam_weight_manifest(&vb, &cfg).unwrap();
+
+        assert_eq!(manifest.required.len(), 12 + Backbone::VitB.depth() * 14);
+    }
+
+    #[test]
+    fn cp_sam_weight_manifest_reports_missing_keys() {
+        let device = Device::Cpu;
+        let cfg = TransformerConfig {
+            backbone: Backbone::VitB,
+            ..Default::default()
+        };
+        let mut tensors = HashMap::new();
+        for name in cp_sam_required_weight_names(&cfg) {
+            if name != "encoder.blocks.0.attn.qkv.weight" {
+                tensors.insert(name, Tensor::zeros((1,), DType::F32, &device).unwrap());
+            }
+        }
+
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let err = validate_cp_sam_weight_manifest(&vb, &cfg)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("missing 1 required tensor"));
+        assert!(err.contains("encoder.blocks.0.attn.qkv.weight"));
+    }
+
+    #[test]
+    fn cp_sam_checkpoint_index_normalizes_module_prefix() {
+        let cfg = TransformerConfig {
+            backbone: Backbone::VitB,
+            ..Default::default()
+        };
+        let tensors = cp_sam_required_weight_names(&cfg)
+            .into_iter()
+            .map(|name| {
+                let source_name = format!("module.{name}");
+                (
+                    source_name.clone(),
+                    CheckpointTensorInfo {
+                        name: source_name.clone(),
+                        source_name,
+                        dtype: "F32".to_string(),
+                        shape: vec![1],
+                        contiguous: true,
+                    },
+                )
+            })
+            .collect();
+        let mut index = CpSamCheckpointIndex {
+            tensors,
+            format: "test".to_string(),
+        };
+
+        normalize_checkpoint_index_names(&mut index).unwrap();
+        index.validate_manifest(&cfg).unwrap();
+
+        let w2 = index.tensor("W2").unwrap();
+        assert_eq!(w2.name, "W2");
+        assert_eq!(w2.source_name, "module.W2");
+    }
+
+    #[test]
+    fn cp_sam_checkpoint_tensor_materializes_w2_when_model_available() {
+        let path = default_model_path();
+        if !path.exists() {
+            eprintln!(
+                "Skipping CP-SAM tensor materialization: model not found at {}",
+                path.display()
+            );
+            return;
+        }
+
+        let cfg = TransformerConfig::default();
+        let tensor = load_cp_sam_checkpoint_tensor_f32(&path, &cfg, "W2").unwrap();
+
+        assert_eq!(tensor.name, "W2");
+        assert_eq!(
+            tensor.shape,
+            vec![cfg.nout * cfg.ps * cfg.ps, cfg.nout, cfg.ps, cfg.ps]
+        );
+        assert_eq!(tensor.data.len(), tensor.shape.iter().product::<usize>());
     }
 
     #[test]

@@ -3,10 +3,14 @@
 //! Port of cellpose/models.py
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use ndarray::{s, Array2, Array3, Array4, ArrayD, IxDyn};
+use serde::Serialize;
 
-use crate::core::{self, ProgressFn};
+#[cfg(feature = "burn")]
+use crate::burn_backend::BurnCpsamModel;
+use crate::core::{self, InferenceBatchOutput, InferenceNetwork, ProgressFn, RunNetTiming};
 use crate::dynamics;
 use crate::error::{CellposeError, Result};
 use crate::network::{Transformer, TransformerConfig};
@@ -22,6 +26,55 @@ pub const MODEL_LIST_FILENAME: &str = "gui_models.txt";
 
 /// Python `CellposeModel` defaults to `use_bfloat16=True`.
 pub const DEFAULT_USE_BFLOAT16: bool = true;
+
+/// Inference backend selection.
+///
+/// `Auto` currently resolves to Candle. `Burn` selects the feature-gated Burn
+/// prototype when compiled with an executable Burn backend feature.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InferenceBackend {
+    Auto,
+    Candle,
+    Burn,
+}
+
+impl Default for InferenceBackend {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl InferenceBackend {
+    pub fn resolve(self) -> Result<Self> {
+        match self {
+            Self::Auto | Self::Candle => Ok(Self::Candle),
+            Self::Burn => {
+                #[cfg(feature = "burn")]
+                {
+                    Ok(Self::Burn)
+                }
+                #[cfg(not(feature = "burn"))]
+                {
+                    Err(burn_backend_unavailable())
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "burn"))]
+fn burn_backend_unavailable() -> CellposeError {
+    #[cfg(feature = "burn")]
+    {
+        crate::burn_backend::unsupported_backend_error()
+    }
+    #[cfg(not(feature = "burn"))]
+    {
+        CellposeError::Model(
+            "Burn backend was not compiled; rebuild with --features burn".to_string(),
+        )
+    }
+}
 
 /// Constructor options mirroring Python `CellposeModel.__init__` kwargs.
 #[derive(Clone, Debug)]
@@ -40,6 +93,8 @@ pub struct CellposeModelOptions {
     pub nchan: Option<usize>,
     /// Python `use_bfloat16`; requests BF16 weights by default.
     pub use_bfloat16: bool,
+    /// Rust backend selector. `Auto` currently resolves to Candle.
+    pub backend: InferenceBackend,
     /// Rust-only override for the transformer shape defaults.
     pub config: Option<TransformerConfig>,
 }
@@ -54,6 +109,7 @@ impl Default for CellposeModelOptions {
             device: None,
             nchan: None,
             use_bfloat16: DEFAULT_USE_BFLOAT16,
+            backend: InferenceBackend::Auto,
             config: None,
         }
     }
@@ -72,6 +128,23 @@ pub struct EvalOutput {
     pub cellprob: ArrayD<f32>,
     /// Style vector after Python-style `squeeze`.
     pub styles: ArrayD<f32>,
+}
+
+/// Optional timing counters for 2D `CellposeModel::eval`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EvalTiming {
+    pub total_s: f64,
+    pub convert_s: f64,
+    pub normalize_s: f64,
+    pub stack_s: f64,
+    pub run_net_s: f64,
+    pub extract_output_s: f64,
+    pub resample_s: f64,
+    pub dynamics_s: f64,
+    pub dynamics_detail: dynamics::ComputeMasksTiming,
+    pub cleanup_s: f64,
+    pub flow_rgb_s: f64,
+    pub run_net: core::RunNetTiming,
 }
 
 /// Borrowed view of the Python `flows` return value.
@@ -218,10 +291,96 @@ fn resolve_pretrained_model_path(pretrained_model: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Concrete network implementation selected for inference.
+pub enum CellposeNetwork {
+    Candle(Transformer),
+    #[cfg(feature = "burn")]
+    Burn(BurnCpsamModel),
+}
+
+impl CellposeNetwork {
+    fn dtype(&self) -> candle_core::DType {
+        match self {
+            Self::Candle(net) => net.dtype(),
+            #[cfg(feature = "burn")]
+            Self::Burn(_) => candle_core::DType::F32,
+        }
+    }
+
+    fn execution_dtype(&self) -> candle_core::DType {
+        match self {
+            Self::Candle(net) => net.execution_dtype(),
+            #[cfg(feature = "burn")]
+            Self::Burn(_) => candle_core::DType::F32,
+        }
+    }
+
+    pub fn actual_device_debug(&self) -> String {
+        match self {
+            Self::Candle(net) => format!("{:?}", net.device()),
+            #[cfg(feature = "burn")]
+            Self::Burn(_) => {
+                #[cfg(feature = "burn-cuda")]
+                {
+                    "BurnCuda(default)".to_string()
+                }
+                #[cfg(all(feature = "burn-ndarray", not(feature = "burn-cuda")))]
+                {
+                    "BurnNdArray(Cpu)".to_string()
+                }
+                #[cfg(not(any(feature = "burn-ndarray", feature = "burn-cuda")))]
+                {
+                    "Burn(unsupported-forward)".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn device(&self) -> &candle_core::Device {
+        match self {
+            Self::Candle(net) => net.device(),
+            #[cfg(feature = "burn")]
+            Self::Burn(_) => panic!("Burn backend does not expose a Candle device"),
+        }
+    }
+
+    fn as_candle(&self) -> Result<&Transformer> {
+        match self {
+            Self::Candle(net) => Ok(net),
+            #[cfg(feature = "burn")]
+            Self::Burn(_) => Err(CellposeError::Model(
+                "this evaluation mode still requires the Candle backend".to_string(),
+            )),
+        }
+    }
+}
+
+impl InferenceNetwork for CellposeNetwork {
+    fn output_channels(&self) -> usize {
+        match self {
+            Self::Candle(net) => net.output_channels(),
+            #[cfg(feature = "burn")]
+            Self::Burn(net) => net.output_channels(),
+        }
+    }
+
+    fn forward_tiles(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<InferenceBatchOutput> {
+        match self {
+            Self::Candle(net) => net.forward_tiles(tiles, timing),
+            #[cfg(feature = "burn")]
+            Self::Burn(net) => net.forward_tiles(tiles, timing),
+        }
+    }
+}
+
 /// Main Cellpose model for cell/nucleus segmentation.
 pub struct CellposeModel {
     /// The underlying ViT-SAM transformer network.
-    pub net: Transformer,
+    pub net: CellposeNetwork,
     /// Compute device.
     pub device: core::Device,
     /// Whether the selected device is an accelerator, matching Python `self.gpu`.
@@ -232,6 +391,8 @@ pub struct CellposeModel {
     pub diam_mean: f32,
     /// Whether bfloat16 inference was requested, matching Python's constructor flag.
     pub use_bfloat16: bool,
+    /// Resolved inference backend.
+    pub backend: InferenceBackend,
 }
 
 impl CellposeModel {
@@ -251,11 +412,12 @@ impl CellposeModel {
             }
         });
 
-        Self::new_with_dtype(
+        Self::new_with_backend(
             &pretrained_model,
             device,
             options.config,
             options.use_bfloat16,
+            options.backend,
         )
     }
 
@@ -285,20 +447,66 @@ impl CellposeModel {
         config: Option<TransformerConfig>,
         use_bfloat16: bool,
     ) -> Result<Self> {
+        Self::new_with_backend(
+            model_path,
+            device,
+            config,
+            use_bfloat16,
+            InferenceBackend::Candle,
+        )
+    }
+
+    /// Create a CellposeModel with explicit backend selection.
+    pub fn new_with_backend(
+        model_path: &Path,
+        device: core::Device,
+        config: Option<TransformerConfig>,
+        use_bfloat16: bool,
+        backend: InferenceBackend,
+    ) -> Result<Self> {
+        let backend = backend.resolve()?;
         let config = config.unwrap_or_default();
-        let candle_device = device.to_candle();
-
-        let dtype = if use_bfloat16 {
-            candle_core::DType::BF16
-        } else {
-            candle_core::DType::F32
-        };
         let model_path = resolve_pretrained_model_path(model_path)?;
-        let net =
-            crate::network::load_model_with_dtype(&model_path, &config, &candle_device, dtype)
-                .map_err(|e| CellposeError::Model(format!("Failed to load model: {}", e)))?;
 
-        let diam_mean = net.diam_mean;
+        let (net, diam_mean) = match backend {
+            InferenceBackend::Candle => {
+                let candle_device = device.try_to_candle()?;
+                let dtype = if use_bfloat16 && device.supports_bfloat16() {
+                    candle_core::DType::BF16
+                } else {
+                    candle_core::DType::F32
+                };
+                let net = crate::network::load_model_with_dtype(
+                    &model_path,
+                    &config,
+                    &candle_device,
+                    dtype,
+                )
+                .map_err(|e| CellposeError::Model(format!("Failed to load model: {}", e)))?;
+                let diam_mean = net.diam_mean;
+                (CellposeNetwork::Candle(net), diam_mean)
+            }
+            InferenceBackend::Burn => {
+                #[cfg(feature = "burn")]
+                {
+                    let net = crate::burn_backend::load_cpsam_model(&model_path, config.clone())
+                        .map_err(|e| {
+                            CellposeError::Model(format!("Failed to load Burn model: {}", e))
+                        })?;
+                    let diam_mean = net
+                        .weights
+                        .tensor("diam_mean")
+                        .and_then(|tensor| tensor.data.first().copied())
+                        .unwrap_or(30.0);
+                    (CellposeNetwork::Burn(net), diam_mean)
+                }
+                #[cfg(not(feature = "burn"))]
+                {
+                    return Err(burn_backend_unavailable());
+                }
+            }
+            InferenceBackend::Auto => unreachable!("backend.resolve() should remove Auto"),
+        };
 
         Ok(Self {
             net,
@@ -307,6 +515,7 @@ impl CellposeModel {
             pretrained_model: model_path,
             diam_mean,
             use_bfloat16,
+            backend,
         })
     }
 
@@ -325,12 +534,13 @@ impl CellposeModel {
         let diam_mean = net.diam_mean;
         let use_bfloat16 = net.dtype() == candle_core::DType::BF16;
         Self {
-            net,
+            net: CellposeNetwork::Candle(net),
             gpu: device != core::Device::Cpu,
             device,
             pretrained_model: PathBuf::new(),
             diam_mean,
             use_bfloat16,
+            backend: InferenceBackend::Candle,
         }
     }
 
@@ -343,6 +553,17 @@ impl CellposeModel {
     /// # Returns
     /// * `EvalOutput` with masks, flows, cellprob, and styles.
     pub fn eval(&self, img: &ArrayD<f32>, params: &EvalParams) -> Result<EvalOutput> {
+        self.eval_with_timing(img, params, None)
+    }
+
+    /// Like `eval`, with optional 2D stage timing for backend profiling.
+    pub fn eval_with_timing(
+        &self,
+        img: &ArrayD<f32>,
+        params: &EvalParams,
+        mut timing: Option<&mut EvalTiming>,
+    ) -> Result<EvalOutput> {
+        let total_start = Instant::now();
         match eval_mode(params) {
             EvalMode::TwoD => {}
             EvalMode::StitchStack => return self.eval_stitch_stack(img, params),
@@ -350,7 +571,11 @@ impl CellposeModel {
         }
 
         // Convert image to standard format (H, W, 3)
+        let t0 = Instant::now();
         let mut img_conv = transforms::convert_image(img, params.channel_axis, None, false)?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.convert_s += t0.elapsed().as_secs_f64();
+        }
 
         // Get image dimensions
         let shape = img_conv.shape();
@@ -362,10 +587,15 @@ impl CellposeModel {
         // Normalize while the image is still channel-last, matching Cellpose.
         let norm_params = eval_normalize_params(params.normalize_params.as_ref(), 1, false);
         if should_apply_normalization(&norm_params) {
+            let t0 = Instant::now();
             img_conv = transforms::normalize_img(&img_conv, &norm_params)?;
+            if let Some(t) = timing.as_deref_mut() {
+                t.normalize_s += t0.elapsed().as_secs_f64();
+            }
         }
 
         // Stack dimension: Python core.run_net expects (Lz, Ly, Lx, nchan).
+        let t0 = Instant::now();
         let mut img_stack = Array4::<f32>::zeros((1, ly, lx, 3));
         for yi in 0..ly {
             for xi in 0..lx {
@@ -374,6 +604,9 @@ impl CellposeModel {
                 }
             }
         }
+        if let Some(t) = timing.as_deref_mut() {
+            t.stack_s += t0.elapsed().as_secs_f64();
+        }
 
         // Python `_run_net` passes `rescale` to `core.run_net(..., rsz=...)`.
         let rsz = if (rescale - 1.0).abs() > 1e-4 {
@@ -381,7 +614,8 @@ impl CellposeModel {
         } else {
             None
         };
-        let (yf, styles) = core::run_net_with_resize_and_progress(
+        let t0 = Instant::now();
+        let (yf, styles) = core::run_net_with_resize_progress_and_timing(
             &self.net,
             &img_stack,
             params.batch_size,
@@ -390,10 +624,15 @@ impl CellposeModel {
             params.bsize,
             rsz,
             params.progress.as_ref(),
+            timing.as_deref_mut().map(|t| &mut t.run_net),
         )?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.run_net_s += t0.elapsed().as_secs_f64();
+        }
 
         // Extract dP and cellprob from network output.
         // Python uses yf[..., -3:-1] for dP and yf[..., -1] for cellprob.
+        let t0 = Instant::now();
         let (_, ly_s, lx_s, nout) = yf.dim();
         let (flow_y_channel, flow_x_channel, cellprob_channel) = output_channels(nout)?;
 
@@ -407,8 +646,12 @@ impl CellposeModel {
                 cellprob[[yi, xi]] = yf[[0, yi, xi, cellprob_channel]];
             }
         }
+        if let Some(t) = timing.as_deref_mut() {
+            t.extract_output_s += t0.elapsed().as_secs_f64();
+        }
 
         // Resample flows back to original size if rescaled
+        let t0 = Instant::now();
         let (dp_out, cellprob_out) = if (rescale - 1.0).abs() > 1e-4 {
             let mut dp_resized = Array3::<f32>::zeros((2, ly, lx));
             for c in 0..2 {
@@ -421,15 +664,19 @@ impl CellposeModel {
         } else {
             (dp.clone(), cellprob.clone())
         };
+        if let Some(t) = timing.as_deref_mut() {
+            t.resample_s += t0.elapsed().as_secs_f64();
+        }
 
         // Compute masks. Python's default resample=True runs dynamics at
         // original size; --no_resample computes masks at network scale.
         let niter = auto_niter(params.niter, rescale);
 
         let masks = if params.compute_masks {
-            let candle_device = self.device.to_candle();
+            let candle_device = self.device.try_to_candle()?;
+            let t0 = Instant::now();
             let masks = if params.resample {
-                let result = dynamics::compute_masks_with_final_pixels_gpu(
+                let result = dynamics::compute_masks_with_final_pixels_gpu_and_timing(
                     &dp_out,
                     &cellprob_out,
                     niter,
@@ -438,10 +685,11 @@ impl CellposeModel {
                     -1,
                     params.max_size_fraction,
                     &candle_device,
+                    timing.as_deref_mut().map(|t| &mut t.dynamics_detail),
                 )?;
                 result.masks
             } else {
-                let result = dynamics::compute_masks_with_final_pixels_gpu(
+                let result = dynamics::compute_masks_with_final_pixels_gpu_and_timing(
                     &dp,
                     &cellprob,
                     niter,
@@ -450,10 +698,20 @@ impl CellposeModel {
                     -1,
                     params.max_size_fraction,
                     &candle_device,
+                    timing.as_deref_mut().map(|t| &mut t.dynamics_detail),
                 )?;
                 result.masks
             };
-            utils::fill_holes_and_remove_small_masks(&masks, params.min_size).into_dyn()
+            if let Some(t) = timing.as_deref_mut() {
+                t.dynamics_s += t0.elapsed().as_secs_f64();
+            }
+            let t0 = Instant::now();
+            let masks =
+                utils::fill_holes_and_remove_small_masks(&masks, params.min_size).into_dyn();
+            if let Some(t) = timing.as_deref_mut() {
+                t.cleanup_s += t0.elapsed().as_secs_f64();
+            }
+            masks
         } else {
             ArrayD::<i32>::zeros(IxDyn(&[0]))
         };
@@ -463,7 +721,12 @@ impl CellposeModel {
         } else {
             (dp, cellprob)
         };
+        let t0 = Instant::now();
         let flow_rgb = plot::dx_to_circ(&flows);
+        if let Some(t) = timing.as_deref_mut() {
+            t.flow_rgb_s += t0.elapsed().as_secs_f64();
+            t.total_s += total_start.elapsed().as_secs_f64();
+        }
 
         Ok(EvalOutput {
             masks,
@@ -545,9 +808,10 @@ impl CellposeModel {
 
         let (ly_s, lx_s) = (preprocessed[0].shape()[0], preprocessed[0].shape()[1]);
         let bsize = params.bsize;
-        let nout = self.net.config.nout;
-        let device = self.net.device();
-        let model_dtype = self.net.w2_dtype();
+        let candle_net = self.net.as_candle()?;
+        let nout = candle_net.config.nout;
+        let device = candle_net.device();
+        let model_dtype = candle_net.w2_dtype();
 
         // Create internal tiles for each image and collect them all. Match
         // Python core.run_net by padding before tiling and cropping after
@@ -611,8 +875,7 @@ impl CellposeModel {
                 .map_err(|e| CellposeError::Model(e.to_string()))?;
         }
 
-        let (pred, _style) = self
-            .net
+        let (pred, _style) = candle_net
             .forward(&batch_tensor)
             .map_err(|e| CellposeError::Inference(e.to_string()))?;
 
@@ -634,7 +897,7 @@ impl CellposeModel {
 
         // Scatter tile outputs back per image and average_tiles
         let niter = auto_niter(params.niter, rescale);
-        let candle_device = self.device.to_candle();
+        let candle_device = self.device.try_to_candle()?;
 
         let mut tile_offset = 0usize;
         let mut per_image: Vec<(Array3<f32>, Array2<f32>, Option<Array2<i32>>)> =
@@ -1409,7 +1672,7 @@ mod tests {
         eval_batch_should_recurse_for_python_list_branch, eval_mode, eval_normalize_params,
         finish_stitch_masks, gaussian_smooth_axis4, image_scaling, output_channels,
         pad_channel_last_image_for_tiling, reflect_index, stitch_plane_min_size, CellposeModel,
-        CellposeModelOptions, EvalMode, EvalOutput, EvalParams, PythonEvalFlow,
+        CellposeModelOptions, EvalMode, EvalOutput, EvalParams, InferenceBackend, PythonEvalFlow,
     };
     use ndarray::{Array3, Array4, ArrayD, IxDyn};
 
@@ -1518,7 +1781,31 @@ mod tests {
         assert!(options.device.is_none());
         assert!(options.nchan.is_none());
         assert!(options.use_bfloat16);
+        assert_eq!(options.backend, InferenceBackend::Auto);
         assert!(options.config.is_none());
+    }
+
+    #[test]
+    fn inference_backend_resolves_available_backends() {
+        assert_eq!(
+            InferenceBackend::Auto.resolve().unwrap(),
+            InferenceBackend::Candle
+        );
+        assert_eq!(
+            InferenceBackend::Candle.resolve().unwrap(),
+            InferenceBackend::Candle
+        );
+
+        #[cfg(feature = "burn")]
+        assert_eq!(
+            InferenceBackend::Burn.resolve().unwrap(),
+            InferenceBackend::Burn
+        );
+        #[cfg(not(feature = "burn"))]
+        {
+            let err = InferenceBackend::Burn.resolve().unwrap_err();
+            assert!(err.to_string().contains("Burn backend"));
+        }
     }
 
     #[test]
