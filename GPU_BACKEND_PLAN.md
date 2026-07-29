@@ -124,6 +124,131 @@ Reach practical GPU inference parity with Python Cellpose:
 - RSS target: no worse than Python by more than 25% for the same image.
 - Maintain CPU behavior and existing public API compatibility.
 
+## Current Focus: Faithful CUDA Dynamics
+
+Goal: implement faithful CUDA/Candle equivalents of Python Cellpose
+`steps_interp` and `masks_to_flows_gpu`, preserving
+`torch.nn.functional.grid_sample(..., align_corners=False)` behavior and mask
+parity.
+
+Why this is now the target:
+
+- After fixing Candle F32 broadcast-weight GEMM shape selection, flows-only
+  network inference is effectively on par with Python/PyTorch CUDA on the
+  demo5 benchmark.
+- The remaining end-to-end gap is in dynamics and flow-error QC:
+  Rust timed dynamics over 10 evals is `6.52s`, while Python cProfile reports
+  `compute_masks` at `2.32s`.
+- The slow Rust substeps are:
+  - `follow_flows_s`: `3.37s` over 10 evals.
+  - `flow_error_qc_s`: `2.97s` over 10 evals.
+  - `flow_error_masks_to_flows_s`: `2.96s` over 10 evals.
+- The current `compute_masks_with_final_pixels_gpu*` wrappers accept a CUDA
+  device but intentionally ignore it and route through the CPU implementation.
+- Python uses GPU/Torch for the corresponding work:
+  - `steps_interp` iterates with `torch.nn.functional.grid_sample`.
+  - `flow_error` calls `masks_to_flows_gpu`.
+  - `_extend_centers_gpu` performs diffusion on Torch tensors.
+
+Implementation plan:
+
+1. Add focused parity fixtures before changing behavior.
+   - Add a small Rust test that compares CPU `steps_interp` to recorded Python
+     `steps_interp` outputs for fractional positions and boundary cases.
+   - Include points exactly at borders, just outside borders after updates,
+     single-pixel foreground, and non-square image shapes.
+   - Add a Python fixture generator under `tools/` that records:
+     `dP`, `inds`, `niter`, `steps_interp` output, masks, and
+     `masks_to_flows_gpu` output.
+   - Keep fixtures small enough for source control or generated under ignored
+     benchmark artifacts if binary arrays are too large.
+
+2. Implement a dedicated CUDA custom op for `steps_interp`.
+   - Do not use the old `follow_flows_gpu` tensor-gather prototype as-is; it
+     used a hand-rolled sampler and was disabled because it did not prove
+     faithful parity.
+   - Add a CUDA kernel that stores positions as `(y, x)` float arrays and
+     performs all `niter` updates in one launch.
+   - Match PyTorch `grid_sample(align_corners=False)` exactly for normalized
+     coordinates:
+     pixel coordinate = `((grid + 1) * size - 1) / 2`.
+   - Match Python’s axis reversal:
+     Torch grid stores `(x, y)`, but public Rust output is `(y, x)`.
+   - Use zero padding semantics for out-of-bounds samples, then clamp final
+     normalized positions to `[-1, 1]` each iteration, matching Python.
+   - Return final pixel coordinates as `Array2<f32>` in `(n_points, 2)`.
+   - Gate the CUDA path behind `device.is_cuda()` and keep CPU behavior as the
+     fallback and reference.
+
+3. Implement CUDA `masks_to_flows_gpu` faithfully.
+   - Keep Python’s algorithmic structure:
+     pad masks by one pixel, build foreground pixel list, build 9-neighbor
+     indices, compute same-label neighbor mask, compute centers with the same
+     center-of-mass snapping semantics, then diffuse from centers.
+   - Start with CPU-side construction of compact arrays
+     (`pix_y`, `pix_x`, `neighbor_indices`, `is_neighbor`, `center_indices`);
+     move the diffusion and gradient/normalization kernels to CUDA first.
+   - Use `f64` diffusion buffers initially because previous f32 diffusion
+     failed focused parity tests. Only revisit f32 after parity and benchmarks
+     prove it is safe.
+   - Add kernels for:
+     center heat injection,
+     9-neighbor diffusion update,
+     gradient extraction,
+     vector normalization,
+     scatter back to `(2, H, W)` output.
+   - Preserve Python’s boundary behavior where final gradients read
+     `T[neighbors]` without applying `isneighbor`, while diffusion does apply
+     `isneighbor`.
+
+4. Wire the GPU dynamics path conservatively.
+   - In `compute_masks_with_final_pixels_gpu_and_timing`, use CUDA
+     `steps_interp` only when the provided device is CUDA and tensor creation
+     succeeds.
+   - In flow-error QC, call CUDA `masks_to_flows_gpu` when the same CUDA device
+     is available.
+   - If any CUDA setup fails, return to the current CPU path with identical
+     behavior; explicit model CUDA failures should still be surfaced elsewhere
+     as they are today.
+
+5. Validate correctness.
+   - Unit tests:
+     - CPU vs Python fixtures for `steps_interp`.
+     - CUDA vs Python fixtures for `steps_interp`.
+     - CPU vs Python fixtures for `masks_to_flows_gpu`.
+     - CUDA vs Python fixtures for `masks_to_flows_gpu`.
+   - Integration:
+     - demo5 exact cell-count parity.
+     - mask artifacts with foreground IoU `1.0` and symmetric best-label IoU
+       `1.0` against Python on `img00.png`-`img04.png`.
+   - Hardware-specific:
+     - run on Quadro RTX 5000 / `sm75` with CUDA 12.8.
+     - do not require BF16, FP16, or TF32.
+
+6. Validate performance.
+   - Benchmark commands:
+     - Rust full masks, no internal timing, demo5, warmup 1, runs 2.
+     - Rust with internal timing to confirm `follow_flows_s` and
+       `flow_error_masks_to_flows_s` shrink.
+     - Python cProfile baseline for `compute_masks`.
+   - Expected direction:
+     - `follow_flows_s` should move toward Python’s ~`0.33s` / 10 evals.
+     - `flow_error_masks_to_flows_s` should move toward Python’s ~`1.43s` /
+       10 evals.
+     - Full Rust masks benchmark should close most of the remaining
+       `13.69s` Rust vs `10.05s` Python demo5 gap.
+
+Risks and constraints:
+
+- `grid_sample(align_corners=False)` parity is the highest-risk part. A fast
+  sampler that changes masks is not acceptable.
+- `masks_to_flows_gpu` includes center-of-mass snapping and boundary-gradient
+  details that affect exact masks. Treat CPU code and Python fixtures as the
+  oracle.
+- The first implementation should prefer correctness and isolated kernels over
+  clever fusion. Fuse only after parity is locked down.
+- Keep the existing CPU path as the reference implementation and fallback.
+
 ## Phase 1: Reproducible Benchmark Harness
 
 Build a benchmark harness that separates compilation, model load, preprocessing,

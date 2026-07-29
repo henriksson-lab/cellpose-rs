@@ -9,7 +9,9 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Module, VarBuilder};
-use candle_transformers::models::segment_anything::image_encoder::ImageEncoderViT;
+use candle_transformers::models::segment_anything::image_encoder::{
+    ImageEncoderViT, ImageEncoderViTTiming,
+};
 use serde::Serialize;
 
 /// ViT backbone variant.
@@ -290,6 +292,16 @@ impl Transformer {
     #[doc(hidden)]
     pub fn probe_batched_encoder_forward(&self, x: &Tensor) -> Result<Tensor> {
         self.encoder.forward(x)
+    }
+
+    /// Directly run the underlying Candle SAM encoder with detailed timing.
+    #[doc(hidden)]
+    pub fn probe_batched_encoder_forward_with_timing(
+        &self,
+        x: &Tensor,
+        timing: &mut ImageEncoderViTTiming,
+    ) -> Result<Tensor> {
+        self.encoder.forward_with_timing(x, timing)
     }
 
     /// Like `forward`, with optional stage timing for backend profiling.

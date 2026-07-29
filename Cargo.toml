@@ -81,4 +81,8 @@ name = "benchmark"
 harness = false
 
 [patch.crates-io]
+candle-core = { path = "vendor/candle-core-0.8.4" }
+candle-kernels = { path = "vendor/candle-kernels-0.8.4" }
+candle-nn = { path = "vendor/candle-nn-0.8.4" }
 candle-transformers = { path = "vendor/candle-transformers-0.8.4" }
+cudarc = { path = "vendor/cudarc-0.13.9" }

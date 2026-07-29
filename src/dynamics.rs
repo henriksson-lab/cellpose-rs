@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use candle_core::{DType, Tensor};
+use candle_core::{Shape, Tensor};
 use ndarray::{s, Array1, Array2, Array3, Array4, ArrayD, Dimension, IxDyn};
 use serde::Serialize;
 
@@ -142,6 +142,30 @@ pub fn compute_masks_with_final_pixels_and_timing(
     flow_threshold: f32,
     min_size: i32,
     max_size_fraction: f32,
+    timing: Option<&mut ComputeMasksTiming>,
+) -> Result<ComputeMasksResult2D> {
+    compute_masks_with_final_pixels_impl(
+        d_p,
+        cellprob,
+        niter,
+        cellprob_threshold,
+        flow_threshold,
+        min_size,
+        max_size_fraction,
+        None,
+        timing,
+    )
+}
+
+fn compute_masks_with_final_pixels_impl(
+    d_p: &Array3<f32>,
+    cellprob: &Array2<f32>,
+    niter: usize,
+    cellprob_threshold: f32,
+    flow_threshold: f32,
+    min_size: i32,
+    max_size_fraction: f32,
+    device: Option<&candle_core::Device>,
     mut timing: Option<&mut ComputeMasksTiming>,
 ) -> Result<ComputeMasksResult2D> {
     let total_start = Instant::now();
@@ -214,7 +238,7 @@ pub fn compute_masks_with_final_pixels_and_timing(
     }
 
     let t0 = Instant::now();
-    let p_final = follow_flows(&d_p_masked, &inds, niter);
+    let p_final = follow_flows_with_device(&d_p_masked, &inds, niter, device)?;
     if let Some(t) = timing.as_deref_mut() {
         t.follow_flows_s += t0.elapsed().as_secs_f64();
     }
@@ -255,9 +279,9 @@ pub fn compute_masks_with_final_pixels_and_timing(
     if flow_threshold > 0.0 && mask_max(&mask) > 0 {
         let t0 = Instant::now();
         if let Some(t) = timing.as_deref_mut() {
-            mask = remove_bad_flow_masks_with_timing(&mask, d_p, flow_threshold, Some(t));
+            mask = remove_bad_flow_masks_with_timing(&mask, d_p, flow_threshold, device, Some(t));
         } else {
-            mask = remove_bad_flow_masks(&mask, d_p, flow_threshold);
+            mask = remove_bad_flow_masks_with_device(&mask, d_p, flow_threshold, device);
         }
         if let Some(t) = timing.as_deref_mut() {
             t.flow_error_qc_s += t0.elapsed().as_secs_f64();
@@ -346,8 +370,7 @@ pub fn compute_masks_with_final_pixels_gpu_and_timing(
     device: &candle_core::Device,
     timing: Option<&mut ComputeMasksTiming>,
 ) -> Result<ComputeMasksResult2D> {
-    let _ = device;
-    compute_masks_with_final_pixels_and_timing(
+    compute_masks_with_final_pixels_impl(
         d_p,
         cellprob,
         niter,
@@ -355,6 +378,7 @@ pub fn compute_masks_with_final_pixels_gpu_and_timing(
         flow_threshold,
         min_size,
         max_size_fraction,
+        Some(device),
         timing,
     )
 }
@@ -465,7 +489,11 @@ pub fn masks_to_flows_gpu(
     device: Option<&candle_core::Device>,
     niter: Option<usize>,
 ) -> Result<Array3<f32>> {
-    let _ = device;
+    if let Some(device) = device {
+        if device.is_cuda() {
+            return masks_to_flows_gpu_cuda(masks, device, niter);
+        }
+    }
     masks_to_flows_with_niter(masks, niter)
 }
 
@@ -660,10 +688,289 @@ pub fn resize_and_compute_masks_3d(
     ))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StepsInterpOp {
+    h: usize,
+    w: usize,
+    n: usize,
+    niter: usize,
+}
+
+impl candle_core::CustomOp3 for StepsInterpOp {
+    fn name(&self) -> &'static str {
+        "cellpose-steps-interp"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &candle_core::CpuStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CpuStorage,
+        l2: &candle_core::Layout,
+        s3: &candle_core::CpuStorage,
+        l3: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CpuStorage, Shape)> {
+        let d_p = s1.as_slice::<f32>()?;
+        let d_p = match l1.contiguous_offsets() {
+            Some((o1, o2)) => &d_p[o1..o2],
+            None => candle_core::bail!("d_p input must be contiguous"),
+        };
+        let inds_y = s2.as_slice::<f32>()?;
+        let inds_y = match l2.contiguous_offsets() {
+            Some((o1, o2)) => &inds_y[o1..o2],
+            None => candle_core::bail!("inds_y input must be contiguous"),
+        };
+        let inds_x = s3.as_slice::<f32>()?;
+        let inds_x = match l3.contiguous_offsets() {
+            Some((o1, o2)) => &inds_x[o1..o2],
+            None => candle_core::bail!("inds_x input must be contiguous"),
+        };
+
+        validate_steps_interp_shapes(*self, l1, l2, l3)?;
+
+        let mut out = vec![0f32; self.n * 2];
+        for i in 0..self.n {
+            let mut y = inds_y[i];
+            let mut x = inds_x[i];
+            for _ in 0..self.niter {
+                let dy = sample_steps_interp_channel(d_p, 0, y, x, self.h, self.w);
+                let dx = sample_steps_interp_channel(d_p, 1, y, x, self.h, self.w);
+                y = (y + dy).clamp(0.0, self.h as f32 - 1.0);
+                x = (x + dx).clamp(0.0, self.w as f32 - 1.0);
+            }
+            out[i * 2] = y;
+            out[i * 2 + 1] = x;
+        }
+
+        Ok((
+            candle_core::WithDType::to_cpu_storage_owned(out),
+            Shape::from((self.n, 2)),
+        ))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CudaStorage,
+        l2: &candle_core::Layout,
+        s3: &candle_core::CudaStorage,
+        l3: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::backend::BackendStorage;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchAsync, LaunchConfig};
+        use candle_core::cuda_backend::cudarc::nvrtc;
+        use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice, WrapErr};
+
+        const MODULE_NAME: &str = "cellpose_steps_interp_f32";
+        const FUNC_NAME: &str = "cellpose_steps_interp_f32";
+        const CUDA_SRC: &str = r#"
+extern "C" __device__ float cellpose_sample_flow(
+    const float* __restrict__ dp,
+    unsigned int channel,
+    float y,
+    float x,
+    unsigned int h,
+    unsigned int w) {
+    float sample_y = h > 1 ? y * ((float)h) / ((float)h - 1.0f) - 0.5f : 0.0f;
+    float sample_x = w > 1 ? x * ((float)w) / ((float)w - 1.0f) - 0.5f : 0.0f;
+
+    int y0 = (int)floorf(sample_y);
+    int x0 = (int)floorf(sample_x);
+    int y1 = y0 + 1;
+    int x1 = x0 + 1;
+    float fy = sample_y - (float)y0;
+    float fx = sample_x - (float)x0;
+
+    float acc = 0.0f;
+    unsigned long long channel_offset = ((unsigned long long)channel) * h * w;
+    if (y0 >= 0 && y0 < (int)h && x0 >= 0 && x0 < (int)w) {
+        acc += dp[channel_offset + ((unsigned long long)y0) * w + x0] * (1.0f - fy) * (1.0f - fx);
+    }
+    if (y0 >= 0 && y0 < (int)h && x1 >= 0 && x1 < (int)w) {
+        acc += dp[channel_offset + ((unsigned long long)y0) * w + x1] * (1.0f - fy) * fx;
+    }
+    if (y1 >= 0 && y1 < (int)h && x0 >= 0 && x0 < (int)w) {
+        acc += dp[channel_offset + ((unsigned long long)y1) * w + x0] * fy * (1.0f - fx);
+    }
+    if (y1 >= 0 && y1 < (int)h && x1 >= 0 && x1 < (int)w) {
+        acc += dp[channel_offset + ((unsigned long long)y1) * w + x1] * fy * fx;
+    }
+    return acc;
+}
+
+extern "C" __global__ void cellpose_steps_interp_f32(
+    const float* __restrict__ dp,
+    const float* __restrict__ inds_y,
+    const float* __restrict__ inds_x,
+    float* __restrict__ out,
+    unsigned int n,
+    unsigned int h,
+    unsigned int w,
+    unsigned int niter) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+
+    float y = inds_y[i];
+    float x = inds_x[i];
+    float max_y = (float)h - 1.0f;
+    float max_x = (float)w - 1.0f;
+    for (unsigned int t = 0; t < niter; ++t) {
+        float dy = cellpose_sample_flow(dp, 0, y, x, h, w);
+        float dx = cellpose_sample_flow(dp, 1, y, x, h, w);
+        y = fminf(fmaxf(y + dy, 0.0f), max_y);
+        x = fminf(fmaxf(x + dx, 0.0f), max_x);
+    }
+    out[((unsigned long long)i) * 2] = y;
+    out[((unsigned long long)i) * 2 + 1] = x;
+}
+"#;
+
+        validate_steps_interp_shapes(*self, l1, l2, l3)?;
+
+        let d_p = match &s1.slice {
+            CudaStorageSlice::F32(slice) => slice,
+            _ => candle_core::bail!("d_p input must be f32, got {:?}", s1.dtype()),
+        };
+        let d_p = match l1.contiguous_offsets() {
+            Some((o1, o2)) => d_p.slice(o1..o2),
+            None => candle_core::bail!("d_p input must be contiguous"),
+        };
+        let inds_y = match &s2.slice {
+            CudaStorageSlice::F32(slice) => slice,
+            _ => candle_core::bail!("inds_y input must be f32, got {:?}", s2.dtype()),
+        };
+        let inds_y = match l2.contiguous_offsets() {
+            Some((o1, o2)) => inds_y.slice(o1..o2),
+            None => candle_core::bail!("inds_y input must be contiguous"),
+        };
+        let inds_x = match &s3.slice {
+            CudaStorageSlice::F32(slice) => slice,
+            _ => candle_core::bail!("inds_x input must be f32, got {:?}", s3.dtype()),
+        };
+        let inds_x = match l3.contiguous_offsets() {
+            Some((o1, o2)) => inds_x.slice(o1..o2),
+            None => candle_core::bail!("inds_x input must be contiguous"),
+        };
+
+        let dev = s1.device();
+        let cuda_dev = dev.cuda_device();
+        if !cuda_dev.has_func(MODULE_NAME, FUNC_NAME) {
+            let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?;
+            cuda_dev.load_ptx(ptx, MODULE_NAME, &[FUNC_NAME]).w()?;
+        }
+        let func = cuda_dev.get_func(MODULE_NAME, FUNC_NAME).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{FUNC_NAME}"))
+        })?;
+
+        let out = cuda_dev.alloc_zeros::<f32>(self.n * 2).w()?;
+        if self.n > 0 {
+            let cfg = LaunchConfig::for_num_elems(self.n as u32);
+            let params = (
+                &d_p,
+                &inds_y,
+                &inds_x,
+                &out,
+                self.n as u32,
+                self.h as u32,
+                self.w as u32,
+                self.niter as u32,
+            );
+            unsafe { func.launch(cfg, params) }.w()?;
+        }
+
+        Ok((
+            CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
+            Shape::from((self.n, 2)),
+        ))
+    }
+}
+
+fn validate_steps_interp_shapes(
+    op: StepsInterpOp,
+    l1: &candle_core::Layout,
+    l2: &candle_core::Layout,
+    l3: &candle_core::Layout,
+) -> candle_core::Result<()> {
+    if l1.shape().dims() != [2, op.h, op.w] {
+        candle_core::bail!(
+            "unexpected d_p shape {:?}, expected {:?}",
+            l1.shape(),
+            [2, op.h, op.w]
+        );
+    }
+    if l2.shape().dims() != [op.n] || l3.shape().dims() != [op.n] {
+        candle_core::bail!(
+            "unexpected index shapes {:?} {:?}, expected {:?}",
+            l2.shape(),
+            l3.shape(),
+            [op.n]
+        );
+    }
+    Ok(())
+}
+
+#[inline]
+fn sample_steps_interp_channel(
+    d_p: &[f32],
+    channel: usize,
+    y: f32,
+    x: f32,
+    h: usize,
+    w: usize,
+) -> f32 {
+    let sample_y = if h > 1 {
+        y * h as f32 / (h as f32 - 1.0) - 0.5
+    } else {
+        0.0
+    };
+    let sample_x = if w > 1 {
+        x * w as f32 / (w as f32 - 1.0) - 0.5
+    } else {
+        0.0
+    };
+    let y0 = sample_y.floor() as i64;
+    let x0 = sample_x.floor() as i64;
+    let y1 = y0 + 1;
+    let x1 = x0 + 1;
+    let fy = sample_y - y0 as f32;
+    let fx = sample_x - x0 as f32;
+    let channel_offset = channel * h * w;
+    let get = |yy: i64, xx: i64| -> f32 {
+        if yy >= 0 && yy < h as i64 && xx >= 0 && xx < w as i64 {
+            d_p[channel_offset + yy as usize * w + xx as usize]
+        } else {
+            0.0
+        }
+    };
+
+    get(y0, x0) * (1.0 - fy) * (1.0 - fx)
+        + get(y0, x1) * (1.0 - fy) * fx
+        + get(y1, x0) * fy * (1.0 - fx)
+        + get(y1, x1) * fy * fx
+}
+
+fn follow_flows_with_device(
+    d_p: &Array3<f32>,
+    inds: &[(usize, usize)],
+    niter: usize,
+    device: Option<&candle_core::Device>,
+) -> Result<Array2<f32>> {
+    if let Some(device) = device {
+        if device.is_cuda() {
+            return follow_flows_gpu(d_p, inds, niter, device);
+        }
+    }
+    Ok(steps_interp(d_p, inds, niter))
+}
+
 /// GPU-accelerated Euler integration of the flow field.
 ///
-/// Uploads the flow field and starting positions to GPU, then iterates
-/// with all N points updated in parallel per step.
+/// Runs all iterations in a single CUDA custom op and mirrors PyTorch
+/// `grid_sample(..., align_corners=False)` zero-padding behavior.
 #[allow(dead_code)]
 fn follow_flows_gpu(
     d_p: &Array3<f32>,
@@ -679,203 +986,30 @@ fn follow_flows_gpu(
     let h = d_p.shape()[1];
     let w = d_p.shape()[2];
 
-    // Upload flow field to GPU as (2, H*W) for flat indexing
-    let d_p_flat: Vec<f32> = d_p
-        .as_slice()
-        .unwrap_or(&d_p.iter().copied().collect::<Vec<_>>())
-        .to_vec();
+    let d_p_flat: Vec<f32> = d_p.iter().copied().collect();
     let d_p_tensor = Tensor::from_vec(d_p_flat, (2, h, w), device)
         .map_err(|e| CellposeError::Compute(format!("GPU tensor: {}", e)))?;
-    // Reshape to (2, H*W) for gather
-    let d_p_flat_tensor = d_p_tensor
-        .reshape((2, h * w))
-        .map_err(|e| CellposeError::Compute(format!("reshape: {}", e)))?;
-
-    // Initial positions on GPU
-    let pos_y_vec: Vec<f32> = inds.iter().map(|&(y, _)| y as f32).collect();
-    let pos_x_vec: Vec<f32> = inds.iter().map(|&(_, x)| x as f32).collect();
-    let mut pos_y = Tensor::from_vec(pos_y_vec, (n,), device)
+    let inds_y: Vec<f32> = inds.iter().map(|&(y, _)| y as f32).collect();
+    let inds_x: Vec<f32> = inds.iter().map(|&(_, x)| x as f32).collect();
+    let inds_y = Tensor::from_vec(inds_y, (n,), device)
         .map_err(|e| CellposeError::Compute(format!("pos_y: {}", e)))?;
-    let mut pos_x = Tensor::from_vec(pos_x_vec, (n,), device)
+    let inds_x = Tensor::from_vec(inds_x, (n,), device)
         .map_err(|e| CellposeError::Compute(format!("pos_x: {}", e)))?;
 
-    let h_max_f = (h as f32) - 1.0;
-    let w_max_f = (w as f32) - 1.0;
-
-    // Constants on GPU (all F32 to match positions)
-    let zeros = Tensor::zeros((n,), DType::F32, device)
-        .map_err(|e| CellposeError::Compute(format!("zeros: {}", e)))?;
-    let h_max = Tensor::full(h_max_f, (n,), device)
-        .map_err(|e| CellposeError::Compute(format!("h_max: {}", e)))?;
-    let w_max = Tensor::full(w_max_f, (n,), device)
-        .map_err(|e| CellposeError::Compute(format!("w_max: {}", e)))?;
-    let ones_n = Tensor::ones((n,), DType::F32, device)
-        .map_err(|e| CellposeError::Compute(format!("ones: {}", e)))?;
-
-    // Extract flow channels once (outside loop)
-    let d_p_y = d_p_flat_tensor
-        .get(0)
-        .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
-    let d_p_x = d_p_flat_tensor
-        .get(1)
-        .map_err(|e| CellposeError::Compute(format!("get: {}", e)))?;
-    let w_scalar = w as f64;
-
-    for _t in 0..niter {
-        // Floor positions
-        let y0 = pos_y
-            .floor()
-            .map_err(|e| CellposeError::Compute(format!("floor: {}", e)))?;
-        let x0 = pos_x
-            .floor()
-            .map_err(|e| CellposeError::Compute(format!("floor: {}", e)))?;
-
-        // Fractional parts
-        let fy = (&pos_y - &y0).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?;
-        let fx = (&pos_x - &x0).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?;
-
-        // Clamp corner indices
-        let y0c = y0
-            .clamp(&zeros, &h_max)
-            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-        let x0c = x0
-            .clamp(&zeros, &w_max)
-            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-        let y1c = (&y0 + 1.0f64)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .clamp(&zeros, &h_max)
-            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-        let x1c = (&x0 + 1.0f64)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .clamp(&zeros, &w_max)
-            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-
-        // Linear indices for the 4 corners: idx = y * W + x
-        let y0f = y0c
-            .to_dtype(DType::F32)
-            .map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
-        let x0f = x0c
-            .to_dtype(DType::F32)
-            .map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
-        let y1f = y1c
-            .to_dtype(DType::F32)
-            .map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
-        let x1f = x1c
-            .to_dtype(DType::F32)
-            .map_err(|e| CellposeError::Compute(format!("f32: {}", e)))?;
-
-        let idx00 = (y0f
-            .affine(w_scalar, 0.0)
-            .map_err(|e| CellposeError::Compute(format!("affine: {}", e)))?
-            + &x0f)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-        let idx01 = (y0f
-            .affine(w_scalar, 0.0)
-            .map_err(|e| CellposeError::Compute(format!("affine: {}", e)))?
-            + &x1f)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-        let idx10 = (y1f
-            .affine(w_scalar, 0.0)
-            .map_err(|e| CellposeError::Compute(format!("affine: {}", e)))?
-            + &x0f)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-        let idx11 = (y1f
-            .affine(w_scalar, 0.0)
-            .map_err(|e| CellposeError::Compute(format!("affine: {}", e)))?
-            + &x1f)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .to_dtype(DType::U32)
-            .map_err(|e| CellposeError::Compute(format!("u32: {}", e)))?;
-
-        // Bilinear weights
-        let w00 = ((&ones_n - &fy).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?
-            * (&ones_n - &fx).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?)
-        .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
-        let w01 = ((&ones_n - &fy).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?
-            * &fx)
-            .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
-        let w10 = (&fy
-            * (&ones_n - &fx).map_err(|e| CellposeError::Compute(format!("sub: {}", e)))?)
-        .map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
-        let w11 = (&fy * &fx).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?;
-
-        let dy = {
-            let v00 = d_p_y
-                .index_select(&idx00, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            let v01 = d_p_y
-                .index_select(&idx01, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            let v10 = d_p_y
-                .index_select(&idx10, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            let v11 = d_p_y
-                .index_select(&idx11, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            ((&v00 * &w00).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
-                + (&v01 * &w01).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
-                + (&v10 * &w10).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
-                + (&v11 * &w11).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-        };
-
-        let dx = {
-            let v00 = d_p_x
-                .index_select(&idx00, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            let v01 = d_p_x
-                .index_select(&idx01, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            let v10 = d_p_x
-                .index_select(&idx10, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            let v11 = d_p_x
-                .index_select(&idx11, 0)
-                .map_err(|e| CellposeError::Compute(format!("gather: {}", e)))?;
-            ((&v00 * &w00).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
-                + (&v01 * &w01).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
-                + (&v10 * &w10).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?
-                + (&v11 * &w11).map_err(|e| CellposeError::Compute(format!("mul: {}", e)))?)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-        };
-
-        // Update positions and clamp
-        pos_y = (&pos_y + &dy)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .clamp(&zeros, &h_max)
-            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?;
-        pos_x = (&pos_x + &dx)
-            .map_err(|e| CellposeError::Compute(format!("add: {}", e)))?
-            .clamp(&zeros, &w_max)
-            .map_err(|e| CellposeError::Compute(format!("clamp: {}", e)))?;
-    }
-
-    // Copy results back to CPU
-    let final_y: Vec<f32> = pos_y
-        .to_vec1()
-        .map_err(|e| CellposeError::Compute(format!("to_vec1: {}", e)))?;
-    let final_x: Vec<f32> = pos_x
-        .to_vec1()
-        .map_err(|e| CellposeError::Compute(format!("to_vec1: {}", e)))?;
+    let out = d_p_tensor
+        .apply_op3_no_bwd(&inds_y, &inds_x, &StepsInterpOp { h, w, n, niter })
+        .map_err(|e| CellposeError::Compute(format!("steps_interp cuda: {}", e)))?;
+    let final_pos: Vec<f32> = out
+        .to_vec2::<f32>()
+        .map_err(|e| CellposeError::Compute(format!("to_vec2: {}", e)))?
+        .into_iter()
+        .flatten()
+        .collect();
 
     let mut result = Array2::<f32>::zeros((n, 2));
     for i in 0..n {
-        result[[i, 0]] = final_y[i];
-        result[[i, 1]] = final_x[i];
+        result[[i, 0]] = final_pos[i * 2];
+        result[[i, 1]] = final_pos[i * 2 + 1];
     }
     Ok(result)
 }
@@ -907,6 +1041,757 @@ pub fn follow_flows(d_p: &Array3<f32>, inds: &[(usize, usize)], niter: usize) ->
 /// Flow field of shape `(2, H, W)` — `[0]` is dY, `[1]` is dX.
 pub fn masks_to_flows(masks: &Array2<i32>) -> Result<Array3<f32>> {
     masks_to_flows_with_niter(masks, None)
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct MasksToFlowsGpuOp {
+    h: usize,
+    w: usize,
+    n_pix: usize,
+    n_iter: usize,
+    nb_offset: usize,
+    grad_offset: usize,
+    pix_y_offset: usize,
+    pix_x_offset: usize,
+    is_center_offset: usize,
+}
+
+impl candle_core::CustomOp1 for MasksToFlowsGpuOp {
+    fn name(&self) -> &'static str {
+        "cellpose-masks-to-flows"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _storage: &candle_core::CpuStorage,
+        _layout: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CpuStorage, Shape)> {
+        candle_core::bail!("masks-to-flows custom op is only implemented for cuda")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        storage: &candle_core::CudaStorage,
+        layout: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::backend::BackendStorage;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchAsync, LaunchConfig};
+        use candle_core::cuda_backend::cudarc::nvrtc;
+        use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice, WrapErr};
+
+        const MODULE_NAME: &str = "cellpose_masks_to_flows_f64";
+        const DIFFUSE_FUNC: &str = "cellpose_diffuse_centers_f64";
+        const SCATTER_FUNC: &str = "cellpose_scatter_flows_f32";
+        const CUDA_SRC: &str = r#"
+extern "C" __global__ void cellpose_diffuse_centers_f64(
+    const double* __restrict__ t_src,
+    double* __restrict__ t_dst,
+    const unsigned int* __restrict__ meta,
+    unsigned int n_pix,
+    unsigned int nb_offset,
+    unsigned int is_center_offset) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pix) {
+        return;
+    }
+    const unsigned int invalid = 0xffffffffu;
+    double sum = 0.0;
+    unsigned int base = nb_offset + i * 9u;
+    for (unsigned int k = 0; k < 9u; ++k) {
+        unsigned int idx = meta[base + k];
+        if (idx != invalid) {
+            sum += t_src[idx] + (meta[is_center_offset + idx] != 0u ? 1.0 : 0.0);
+        }
+    }
+    t_dst[i] = sum / 9.0;
+}
+
+extern "C" __global__ void cellpose_scatter_flows_f32(
+    const double* __restrict__ t,
+    const unsigned int* __restrict__ meta,
+    float* __restrict__ out,
+    unsigned int n_pix,
+    unsigned int h,
+    unsigned int w,
+    unsigned int grad_offset,
+    unsigned int pix_y_offset,
+    unsigned int pix_x_offset) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pix) {
+        return;
+    }
+    const unsigned int invalid = 0xffffffffu;
+    unsigned int base = grad_offset + i * 9u;
+    unsigned int up_idx = meta[base + 1u];
+    unsigned int down_idx = meta[base + 2u];
+    unsigned int left_idx = meta[base + 3u];
+    unsigned int right_idx = meta[base + 4u];
+
+    double t_up = up_idx != invalid ? t[up_idx] : 0.0;
+    double t_down = down_idx != invalid ? t[down_idx] : 0.0;
+    double t_left = left_idx != invalid ? t[left_idx] : 0.0;
+    double t_right = right_idx != invalid ? t[right_idx] : 0.0;
+    double dy = t_down - t_up;
+    double dx = t_right - t_left;
+    double mag = sqrt(dy * dy + dx * dx) + 1e-60;
+
+    unsigned int py = meta[pix_y_offset + i];
+    unsigned int px = meta[pix_x_offset + i];
+    if (py >= 1u && py <= h && px >= 1u && px <= w) {
+        unsigned long long out_idx = ((unsigned long long)(py - 1u)) * w + (px - 1u);
+        out[out_idx] = (float)(dy / mag);
+        out[((unsigned long long)h) * w + out_idx] = (float)(dx / mag);
+    }
+}
+"#;
+
+        if layout.shape().elem_count() < self.is_center_offset + self.n_pix {
+            candle_core::bail!("metadata tensor is too small for masks-to-flows op")
+        }
+        let meta = match &storage.slice {
+            CudaStorageSlice::U32(slice) => slice,
+            _ => candle_core::bail!("metadata tensor must be u32, got {:?}", storage.dtype()),
+        };
+        let meta = match layout.contiguous_offsets() {
+            Some((o1, o2)) => meta.slice(o1..o2),
+            None => candle_core::bail!("metadata tensor must be contiguous"),
+        };
+
+        let dev = storage.device();
+        let cuda_dev = dev.cuda_device();
+        if !cuda_dev.has_func(MODULE_NAME, DIFFUSE_FUNC) {
+            let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?;
+            cuda_dev
+                .load_ptx(ptx, MODULE_NAME, &[DIFFUSE_FUNC, SCATTER_FUNC])
+                .w()?;
+        }
+        let diffuse = cuda_dev
+            .get_func(MODULE_NAME, DIFFUSE_FUNC)
+            .ok_or_else(|| {
+                candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{DIFFUSE_FUNC}"))
+            })?;
+        let scatter = cuda_dev
+            .get_func(MODULE_NAME, SCATTER_FUNC)
+            .ok_or_else(|| {
+                candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{SCATTER_FUNC}"))
+            })?;
+
+        let mut t_src = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
+        let mut t_dst = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
+        if self.n_pix > 0 {
+            let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
+            for _ in 0..self.n_iter {
+                let params = (
+                    &t_src,
+                    &t_dst,
+                    &meta,
+                    self.n_pix as u32,
+                    self.nb_offset as u32,
+                    self.is_center_offset as u32,
+                );
+                unsafe { diffuse.clone().launch(cfg, params) }.w()?;
+                std::mem::swap(&mut t_src, &mut t_dst);
+            }
+        }
+
+        let out = cuda_dev.alloc_zeros::<f32>(2 * self.h * self.w).w()?;
+        if self.n_pix > 0 {
+            let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
+            let params = (
+                &t_src,
+                &meta,
+                &out,
+                self.n_pix as u32,
+                self.h as u32,
+                self.w as u32,
+                self.grad_offset as u32,
+                self.pix_y_offset as u32,
+                self.pix_x_offset as u32,
+            );
+            unsafe { scatter.launch(cfg, params) }.w()?;
+        }
+
+        Ok((
+            CudaStorage::wrap_cuda_slice(out, storage.device.clone()),
+            Shape::from((2, self.h, self.w)),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct FlowErrorsGpuOp {
+    h: usize,
+    w: usize,
+    n_pix: usize,
+    n_masks: usize,
+    n_iter: usize,
+    nb_offset: usize,
+    grad_offset: usize,
+    pix_y_offset: usize,
+    pix_x_offset: usize,
+    is_center_offset: usize,
+    label_offset: usize,
+    count_offset: usize,
+}
+
+impl candle_core::CustomOp2 for FlowErrorsGpuOp {
+    fn name(&self) -> &'static str {
+        "cellpose-flow-errors"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _s1: &candle_core::CpuStorage,
+        _l1: &candle_core::Layout,
+        _s2: &candle_core::CpuStorage,
+        _l2: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CpuStorage, Shape)> {
+        candle_core::bail!("flow-errors custom op is only implemented for cuda")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CudaStorage,
+        l2: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::backend::BackendStorage;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchAsync, LaunchConfig};
+        use candle_core::cuda_backend::cudarc::nvrtc;
+        use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice, WrapErr};
+
+        const MODULE_NAME: &str = "cellpose_flow_errors_f64";
+        const DIFFUSE_FUNC: &str = "cellpose_flow_error_diffuse_f64";
+        const ACCUM_FUNC: &str = "cellpose_flow_error_accumulate_f64";
+        const FINISH_FUNC: &str = "cellpose_flow_error_finish_f32";
+        const CUDA_SRC: &str = r#"
+extern "C" __device__ double cellpose_atomic_add_double(double* address, double val) {
+#if __CUDA_ARCH__ >= 600
+    return atomicAdd(address, val);
+#else
+    unsigned long long int* address_as_ull = (unsigned long long int*)address;
+    unsigned long long int old = *address_as_ull;
+    unsigned long long int assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(address_as_ull, assumed,
+            __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+    return __longlong_as_double(old);
+#endif
+}
+
+extern "C" __global__ void cellpose_flow_error_diffuse_f64(
+    const double* __restrict__ t_src,
+    double* __restrict__ t_dst,
+    const unsigned int* __restrict__ meta,
+    unsigned int n_pix,
+    unsigned int nb_offset,
+    unsigned int is_center_offset) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pix) {
+        return;
+    }
+    const unsigned int invalid = 0xffffffffu;
+    double sum = 0.0;
+    unsigned int base = nb_offset + i * 9u;
+    for (unsigned int k = 0; k < 9u; ++k) {
+        unsigned int idx = meta[base + k];
+        if (idx != invalid) {
+            sum += t_src[idx] + (meta[is_center_offset + idx] != 0u ? 1.0 : 0.0);
+        }
+    }
+    t_dst[i] = sum / 9.0;
+}
+
+extern "C" __global__ void cellpose_flow_error_accumulate_f64(
+    const double* __restrict__ t,
+    const unsigned int* __restrict__ meta,
+    const float* __restrict__ d_p_net,
+    double* __restrict__ sums,
+    unsigned int n_pix,
+    unsigned int h,
+    unsigned int w,
+    unsigned int grad_offset,
+    unsigned int pix_y_offset,
+    unsigned int pix_x_offset,
+    unsigned int label_offset) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pix) {
+        return;
+    }
+    const unsigned int invalid = 0xffffffffu;
+    unsigned int label = meta[label_offset + i];
+    if (label == 0u) {
+        return;
+    }
+
+    unsigned int py = meta[pix_y_offset + i];
+    unsigned int px = meta[pix_x_offset + i];
+    if (py < 1u || py > h || px < 1u || px > w) {
+        return;
+    }
+
+    unsigned int base = grad_offset + i * 9u;
+    unsigned int up_idx = meta[base + 1u];
+    unsigned int down_idx = meta[base + 2u];
+    unsigned int left_idx = meta[base + 3u];
+    unsigned int right_idx = meta[base + 4u];
+
+    double t_up = up_idx != invalid ? t[up_idx] : 0.0;
+    double t_down = down_idx != invalid ? t[down_idx] : 0.0;
+    double t_left = left_idx != invalid ? t[left_idx] : 0.0;
+    double t_right = right_idx != invalid ? t[right_idx] : 0.0;
+    double dy = t_down - t_up;
+    double dx = t_right - t_left;
+    double mag = sqrt(dy * dy + dx * dx) + 1e-60;
+
+    unsigned long long pixel = ((unsigned long long)(py - 1u)) * w + (px - 1u);
+    unsigned long long channel_offset = ((unsigned long long)h) * w;
+    double flow_y = (double)((float)(dy / mag));
+    double flow_x = (double)((float)(dx / mag));
+    double net_y = ((double)d_p_net[pixel]) / 5.0;
+    double net_x = ((double)d_p_net[channel_offset + pixel]) / 5.0;
+    double err_y = flow_y - net_y;
+    double err_x = flow_x - net_x;
+    cellpose_atomic_add_double(&sums[label - 1u], err_y * err_y + err_x * err_x);
+}
+
+extern "C" __global__ void cellpose_flow_error_finish_f32(
+    const double* __restrict__ sums,
+    const unsigned int* __restrict__ meta,
+    float* __restrict__ out,
+    unsigned int n_masks,
+    unsigned int count_offset) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_masks) {
+        return;
+    }
+    unsigned int count = meta[count_offset + i];
+    out[i] = count > 0u ? (float)(sums[i] / (double)count) : 0.0f;
+}
+"#;
+
+        if l1.shape().elem_count() < self.count_offset + self.n_masks {
+            candle_core::bail!("metadata tensor is too small for flow-errors op")
+        }
+        if l2.shape().dims() != [2, self.h, self.w] {
+            candle_core::bail!(
+                "unexpected d_p_net shape {:?}, expected {:?}",
+                l2.shape(),
+                [2, self.h, self.w]
+            );
+        }
+        let meta = match &s1.slice {
+            CudaStorageSlice::U32(slice) => slice,
+            _ => candle_core::bail!("metadata tensor must be u32, got {:?}", s1.dtype()),
+        };
+        let meta = match l1.contiguous_offsets() {
+            Some((o1, o2)) => meta.slice(o1..o2),
+            None => candle_core::bail!("metadata tensor must be contiguous"),
+        };
+        let d_p_net = match &s2.slice {
+            CudaStorageSlice::F32(slice) => slice,
+            _ => candle_core::bail!("d_p_net tensor must be f32, got {:?}", s2.dtype()),
+        };
+        let d_p_net = match l2.contiguous_offsets() {
+            Some((o1, o2)) => d_p_net.slice(o1..o2),
+            None => candle_core::bail!("d_p_net tensor must be contiguous"),
+        };
+
+        let dev = s1.device();
+        let cuda_dev = dev.cuda_device();
+        if !cuda_dev.has_func(MODULE_NAME, DIFFUSE_FUNC) {
+            let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?;
+            cuda_dev
+                .load_ptx(ptx, MODULE_NAME, &[DIFFUSE_FUNC, ACCUM_FUNC, FINISH_FUNC])
+                .w()?;
+        }
+        let diffuse = cuda_dev
+            .get_func(MODULE_NAME, DIFFUSE_FUNC)
+            .ok_or_else(|| {
+                candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{DIFFUSE_FUNC}"))
+            })?;
+        let accumulate = cuda_dev.get_func(MODULE_NAME, ACCUM_FUNC).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{ACCUM_FUNC}"))
+        })?;
+        let finish = cuda_dev.get_func(MODULE_NAME, FINISH_FUNC).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{FINISH_FUNC}"))
+        })?;
+
+        let mut t_src = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
+        let mut t_dst = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
+        if self.n_pix > 0 {
+            let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
+            for _ in 0..self.n_iter {
+                let params = (
+                    &t_src,
+                    &t_dst,
+                    &meta,
+                    self.n_pix as u32,
+                    self.nb_offset as u32,
+                    self.is_center_offset as u32,
+                );
+                unsafe { diffuse.clone().launch(cfg, params) }.w()?;
+                std::mem::swap(&mut t_src, &mut t_dst);
+            }
+        }
+
+        let sums = cuda_dev.alloc_zeros::<f64>(self.n_masks).w()?;
+        if self.n_pix > 0 && self.n_masks > 0 {
+            let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
+            let params = (
+                &t_src,
+                &meta,
+                &d_p_net,
+                &sums,
+                self.n_pix as u32,
+                self.h as u32,
+                self.w as u32,
+                self.grad_offset as u32,
+                self.pix_y_offset as u32,
+                self.pix_x_offset as u32,
+                self.label_offset as u32,
+            );
+            unsafe { accumulate.launch(cfg, params) }.w()?;
+        }
+
+        let out = cuda_dev.alloc_zeros::<f32>(self.n_masks).w()?;
+        if self.n_masks > 0 {
+            let cfg = LaunchConfig::for_num_elems(self.n_masks as u32);
+            let params = (
+                &sums,
+                &meta,
+                &out,
+                self.n_masks as u32,
+                self.count_offset as u32,
+            );
+            unsafe { finish.launch(cfg, params) }.w()?;
+        }
+
+        Ok((
+            CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
+            Shape::from((self.n_masks,)),
+        ))
+    }
+}
+
+fn masks_to_flows_gpu_cuda(
+    masks: &Array2<i32>,
+    device: &candle_core::Device,
+    niter: Option<usize>,
+) -> Result<Array3<f32>> {
+    let (h, w) = (masks.nrows(), masks.ncols());
+    let n_masks = mask_max(masks);
+
+    if n_masks == 0 {
+        return Ok(Array3::<f32>::zeros((2, h, w)));
+    }
+
+    let ly = h + 2;
+    let lx = w + 2;
+    let mut padded = Array2::<i32>::zeros((ly, lx));
+    for y in 0..h {
+        for x in 0..w {
+            padded[[y + 1, x + 1]] = masks[[y, x]];
+        }
+    }
+
+    let slices = find_objects(masks, n_masks);
+    let (centers, exts) = get_centers(masks, &slices);
+    let max_ext = exts.iter().copied().max().unwrap_or(0);
+    let n_iter = niter.unwrap_or(2 * max_ext);
+
+    let offsets: [(i32, i32); 9] = [
+        (0, 0),
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
+
+    let mut pix_y: Vec<usize> = Vec::new();
+    let mut pix_x: Vec<usize> = Vec::new();
+    for y in 0..ly {
+        for x in 0..lx {
+            if padded[[y, x]] != 0 {
+                pix_y.push(y);
+                pix_x.push(x);
+            }
+        }
+    }
+    let n_pix = pix_y.len();
+    if n_pix == 0 {
+        return Ok(Array3::<f32>::zeros((2, h, w)));
+    }
+
+    const INVALID_USIZE: usize = usize::MAX;
+    const INVALID_U32: u32 = u32::MAX;
+    let mut coord_to_idx = vec![INVALID_USIZE; ly * lx];
+    for i in 0..n_pix {
+        coord_to_idx[pix_y[i] * lx + pix_x[i]] = i;
+    }
+
+    let mut nb_indices = vec![[INVALID_USIZE; 9]; n_pix];
+    let mut grad_indices = vec![[INVALID_USIZE; 9]; n_pix];
+    for i in 0..n_pix {
+        let cy = pix_y[i] as i32;
+        let cx = pix_x[i] as i32;
+        let m0 = padded[[pix_y[i], pix_x[i]]];
+        for (k, &(dy, dx)) in offsets.iter().enumerate() {
+            let ny = cy + dy;
+            let nx = cx + dx;
+            if ny >= 0 && ny < ly as i32 && nx >= 0 && nx < lx as i32 {
+                let ny = ny as usize;
+                let nx = nx as usize;
+                let idx = coord_to_idx[ny * lx + nx];
+                if idx != INVALID_USIZE {
+                    grad_indices[i][k] = idx;
+                }
+                if padded[[ny, nx]] == m0 && idx != INVALID_USIZE {
+                    nb_indices[i][k] = idx;
+                }
+            }
+        }
+    }
+
+    let mut is_center = vec![0u32; n_pix];
+    for c in &centers {
+        let py = c.0 + 1;
+        let px = c.1 + 1;
+        let idx = coord_to_idx[py * lx + px];
+        if idx != INVALID_USIZE {
+            is_center[idx] = 1;
+        }
+    }
+
+    let nb_offset = 0;
+    let grad_offset = nb_offset + n_pix * 9;
+    let pix_y_offset = grad_offset + n_pix * 9;
+    let pix_x_offset = pix_y_offset + n_pix;
+    let is_center_offset = pix_x_offset + n_pix;
+    let mut meta = Vec::<u32>::with_capacity(is_center_offset + n_pix);
+
+    for row in &nb_indices {
+        for &idx in row {
+            meta.push(if idx == INVALID_USIZE {
+                INVALID_U32
+            } else {
+                idx as u32
+            });
+        }
+    }
+    for row in &grad_indices {
+        for &idx in row {
+            meta.push(if idx == INVALID_USIZE {
+                INVALID_U32
+            } else {
+                idx as u32
+            });
+        }
+    }
+    meta.extend(pix_y.iter().map(|&v| v as u32));
+    meta.extend(pix_x.iter().map(|&v| v as u32));
+    meta.extend(is_center);
+
+    let meta_tensor = Tensor::from_vec(meta, (is_center_offset + n_pix,), device)
+        .map_err(|e| CellposeError::Compute(format!("masks_to_flows metadata: {}", e)))?;
+    let out = meta_tensor
+        .apply_op1_no_bwd(&MasksToFlowsGpuOp {
+            h,
+            w,
+            n_pix,
+            n_iter,
+            nb_offset,
+            grad_offset,
+            pix_y_offset,
+            pix_x_offset,
+            is_center_offset,
+        })
+        .map_err(|e| CellposeError::Compute(format!("masks_to_flows cuda: {}", e)))?;
+    let out = out
+        .to_vec3::<f32>()
+        .map_err(|e| CellposeError::Compute(format!("masks_to_flows to_vec3: {}", e)))?;
+    let data: Vec<f32> = out.into_iter().flatten().flatten().collect();
+    Array3::from_shape_vec((2, h, w), data)
+        .map_err(|e| CellposeError::Compute(format!("masks_to_flows result shape: {}", e)))
+}
+
+#[cfg(feature = "cuda")]
+fn flow_errors_gpu_cuda(
+    masks: &Array2<i32>,
+    d_p_net: &Array3<f32>,
+    device: &candle_core::Device,
+    niter: Option<usize>,
+) -> Result<Array1<f32>> {
+    let (h, w) = (masks.nrows(), masks.ncols());
+    let n_masks = mask_max(masks) as usize;
+
+    if d_p_net.shape() != [2, h, w] {
+        return Err(CellposeError::Shape(
+            "d_p_net shape does not match masks shape".to_string(),
+        ));
+    }
+    if n_masks == 0 {
+        return Ok(Array1::<f32>::zeros(0));
+    }
+
+    let ly = h + 2;
+    let lx = w + 2;
+    let mut padded = Array2::<i32>::zeros((ly, lx));
+    for y in 0..h {
+        for x in 0..w {
+            padded[[y + 1, x + 1]] = masks[[y, x]];
+        }
+    }
+
+    let slices = find_objects(masks, n_masks as i32);
+    let (centers, exts) = get_centers(masks, &slices);
+    let max_ext = exts.iter().copied().max().unwrap_or(0);
+    let n_iter = niter.unwrap_or(2 * max_ext);
+
+    let offsets: [(i32, i32); 9] = [
+        (0, 0),
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
+
+    let mut pix_y: Vec<usize> = Vec::new();
+    let mut pix_x: Vec<usize> = Vec::new();
+    let mut pix_label: Vec<u32> = Vec::new();
+    let mut counts = vec![0u32; n_masks];
+    for y in 0..ly {
+        for x in 0..lx {
+            let label = padded[[y, x]];
+            if label != 0 {
+                pix_y.push(y);
+                pix_x.push(x);
+                pix_label.push(label as u32);
+                counts[(label - 1) as usize] += 1;
+            }
+        }
+    }
+    let n_pix = pix_y.len();
+    if n_pix == 0 {
+        return Ok(Array1::<f32>::zeros(n_masks));
+    }
+
+    const INVALID_USIZE: usize = usize::MAX;
+    const INVALID_U32: u32 = u32::MAX;
+    let mut coord_to_idx = vec![INVALID_USIZE; ly * lx];
+    for i in 0..n_pix {
+        coord_to_idx[pix_y[i] * lx + pix_x[i]] = i;
+    }
+
+    let mut nb_indices = vec![[INVALID_USIZE; 9]; n_pix];
+    let mut grad_indices = vec![[INVALID_USIZE; 9]; n_pix];
+    for i in 0..n_pix {
+        let cy = pix_y[i] as i32;
+        let cx = pix_x[i] as i32;
+        let m0 = padded[[pix_y[i], pix_x[i]]];
+        for (k, &(dy, dx)) in offsets.iter().enumerate() {
+            let ny = cy + dy;
+            let nx = cx + dx;
+            if ny >= 0 && ny < ly as i32 && nx >= 0 && nx < lx as i32 {
+                let ny = ny as usize;
+                let nx = nx as usize;
+                let idx = coord_to_idx[ny * lx + nx];
+                if idx != INVALID_USIZE {
+                    grad_indices[i][k] = idx;
+                }
+                if padded[[ny, nx]] == m0 && idx != INVALID_USIZE {
+                    nb_indices[i][k] = idx;
+                }
+            }
+        }
+    }
+
+    let mut is_center = vec![0u32; n_pix];
+    for c in &centers {
+        let py = c.0 + 1;
+        let px = c.1 + 1;
+        let idx = coord_to_idx[py * lx + px];
+        if idx != INVALID_USIZE {
+            is_center[idx] = 1;
+        }
+    }
+
+    let nb_offset = 0;
+    let grad_offset = nb_offset + n_pix * 9;
+    let pix_y_offset = grad_offset + n_pix * 9;
+    let pix_x_offset = pix_y_offset + n_pix;
+    let is_center_offset = pix_x_offset + n_pix;
+    let label_offset = is_center_offset + n_pix;
+    let count_offset = label_offset + n_pix;
+    let mut meta = Vec::<u32>::with_capacity(count_offset + n_masks);
+
+    for row in &nb_indices {
+        for &idx in row {
+            meta.push(if idx == INVALID_USIZE {
+                INVALID_U32
+            } else {
+                idx as u32
+            });
+        }
+    }
+    for row in &grad_indices {
+        for &idx in row {
+            meta.push(if idx == INVALID_USIZE {
+                INVALID_U32
+            } else {
+                idx as u32
+            });
+        }
+    }
+    meta.extend(pix_y.iter().map(|&v| v as u32));
+    meta.extend(pix_x.iter().map(|&v| v as u32));
+    meta.extend(is_center);
+    meta.extend(pix_label);
+    meta.extend(counts);
+
+    let meta_tensor = Tensor::from_vec(meta, (count_offset + n_masks,), device)
+        .map_err(|e| CellposeError::Compute(format!("flow_error metadata: {}", e)))?;
+    let d_p_net_flat: Vec<f32> = d_p_net.iter().copied().collect();
+    let d_p_net_tensor = Tensor::from_vec(d_p_net_flat, (2, h, w), device)
+        .map_err(|e| CellposeError::Compute(format!("flow_error d_p_net: {}", e)))?;
+    let out = meta_tensor
+        .apply_op2_no_bwd(
+            &d_p_net_tensor,
+            &FlowErrorsGpuOp {
+                h,
+                w,
+                n_pix,
+                n_masks,
+                n_iter,
+                nb_offset,
+                grad_offset,
+                pix_y_offset,
+                pix_x_offset,
+                is_center_offset,
+                label_offset,
+                count_offset,
+            },
+        )
+        .map_err(|e| CellposeError::Compute(format!("flow_error cuda: {}", e)))?;
+    let errors = out
+        .to_vec1::<f32>()
+        .map_err(|e| CellposeError::Compute(format!("flow_error to_vec1: {}", e)))?;
+    Ok(Array1::from_vec(errors))
 }
 
 fn masks_to_flows_with_niter(masks: &Array2<i32>, niter: Option<usize>) -> Result<Array3<f32>> {
@@ -1306,12 +2191,13 @@ pub fn flow_error(
     masks: &Array2<i32>,
     d_p_net: &Array3<f32>,
 ) -> Result<(Array1<f32>, Array3<f32>)> {
-    flow_error_with_timing(masks, d_p_net, None)
+    flow_error_with_device_and_timing(masks, d_p_net, None, None)
 }
 
-fn flow_error_with_timing(
+fn flow_error_with_device_and_timing(
     masks: &Array2<i32>,
     d_p_net: &Array3<f32>,
+    device: Option<&candle_core::Device>,
     mut timing: Option<&mut ComputeMasksTiming>,
 ) -> Result<(Array1<f32>, Array3<f32>)> {
     let (h, w) = (masks.nrows(), masks.ncols());
@@ -1322,7 +2208,7 @@ fn flow_error_with_timing(
     }
 
     let t0 = Instant::now();
-    let d_p_masks = masks_to_flows(masks)?;
+    let d_p_masks = masks_to_flows_gpu(masks, device, None)?;
     if let Some(t) = timing.as_deref_mut() {
         t.flow_error_masks_to_flows_s += t0.elapsed().as_secs_f64();
     }
@@ -1415,18 +2301,89 @@ pub fn remove_bad_flow_masks(
     d_p: &Array3<f32>,
     threshold: f32,
 ) -> Array2<i32> {
-    remove_bad_flow_masks_with_timing(masks, d_p, threshold, None)
+    remove_bad_flow_masks_with_device(masks, d_p, threshold, None)
+}
+
+fn remove_bad_flow_masks_with_device(
+    masks: &Array2<i32>,
+    d_p: &Array3<f32>,
+    threshold: f32,
+    device: Option<&candle_core::Device>,
+) -> Array2<i32> {
+    remove_bad_flow_masks_with_timing(masks, d_p, threshold, device, None)
 }
 
 fn remove_bad_flow_masks_with_timing(
     masks: &Array2<i32>,
     d_p: &Array3<f32>,
     threshold: f32,
+    device: Option<&candle_core::Device>,
     mut timing: Option<&mut ComputeMasksTiming>,
 ) -> Array2<i32> {
-    let (errors, _) = match flow_error_with_timing(masks, d_p, timing.as_deref_mut()) {
-        Ok(v) => v,
-        Err(_) => return masks.clone(),
+    let errors = {
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(device) = device {
+                if device.is_cuda() {
+                    let t0 = Instant::now();
+                    match flow_errors_gpu_cuda(masks, d_p, device, None) {
+                        Ok(errors) => {
+                            if let Some(t) = timing.as_deref_mut() {
+                                t.flow_error_masks_to_flows_s += t0.elapsed().as_secs_f64();
+                            }
+                            errors
+                        }
+                        Err(_) => {
+                            let (errors, _) = match flow_error_with_device_and_timing(
+                                masks,
+                                d_p,
+                                Some(device),
+                                timing.as_deref_mut(),
+                            ) {
+                                Ok(v) => v,
+                                Err(_) => return masks.clone(),
+                            };
+                            errors
+                        }
+                    }
+                } else {
+                    let (errors, _) = match flow_error_with_device_and_timing(
+                        masks,
+                        d_p,
+                        Some(device),
+                        timing.as_deref_mut(),
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => return masks.clone(),
+                    };
+                    errors
+                }
+            } else {
+                let (errors, _) = match flow_error_with_device_and_timing(
+                    masks,
+                    d_p,
+                    device,
+                    timing.as_deref_mut(),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => return masks.clone(),
+                };
+                errors
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let (errors, _) = match flow_error_with_device_and_timing(
+                masks,
+                d_p,
+                device,
+                timing.as_deref_mut(),
+            ) {
+                Ok(v) => v,
+                Err(_) => return masks.clone(),
+            };
+            errors
+        }
     };
 
     let mut bad: Vec<i32> = Vec::new();
@@ -2603,6 +3560,37 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use ndarray::array;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct DynamicsReference {
+        steps_interp: StepsInterpReference,
+        masks_to_flows_gpu: MasksToFlowsReference,
+    }
+
+    #[derive(Deserialize)]
+    struct StepsInterpReference {
+        d_p_shape: Vec<usize>,
+        d_p: Vec<f32>,
+        inds_y: Vec<usize>,
+        inds_x: Vec<usize>,
+        niter: usize,
+        output_shape: Vec<usize>,
+        output: Vec<f32>,
+    }
+
+    #[derive(Deserialize)]
+    struct MasksToFlowsReference {
+        masks_shape: Vec<usize>,
+        masks: Vec<i32>,
+        output_shape: Vec<usize>,
+        output: Vec<f32>,
+    }
+
+    fn dynamics_reference() -> DynamicsReference {
+        serde_json::from_str(include_str!("../tests/fixtures/dynamics_reference.json"))
+            .expect("valid dynamics reference fixture")
+    }
 
     #[test]
     fn test_max_pool_nd_matches_python_spatial_axes() {
@@ -2729,6 +3717,80 @@ mod tests {
     }
 
     #[test]
+    fn test_steps_interp_matches_python_fixture() {
+        let r = dynamics_reference().steps_interp;
+        assert_eq!(r.d_p_shape, vec![2, 5, 6]);
+        assert_eq!(r.output_shape, vec![2, r.inds_y.len()]);
+        assert_eq!(r.inds_y.len(), r.inds_x.len());
+
+        let d_p = Array3::from_shape_vec((r.d_p_shape[0], r.d_p_shape[1], r.d_p_shape[2]), r.d_p)
+            .unwrap();
+        let inds: Vec<(usize, usize)> = r
+            .inds_y
+            .iter()
+            .zip(r.inds_x.iter())
+            .map(|(&y, &x)| (y, x))
+            .collect();
+
+        let got = steps_interp(&d_p, &inds, r.niter);
+        assert_eq!(got.shape(), &[inds.len(), 2]);
+
+        for i in 0..inds.len() {
+            let expected_y = r.output[i];
+            let expected_x = r.output[inds.len() + i];
+            assert!(
+                (got[[i, 0]] - expected_y).abs() < 1e-5,
+                "point {i} y: got {}, expected {}",
+                got[[i, 0]],
+                expected_y
+            );
+            assert!(
+                (got[[i, 1]] - expected_x).abs() < 1e-5,
+                "point {i} x: got {}, expected {}",
+                got[[i, 1]],
+                expected_x
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_steps_interp_cuda_matches_python_fixture() {
+        let Ok(device) = candle_core::Device::new_cuda(0) else {
+            return;
+        };
+        let r = dynamics_reference().steps_interp;
+        let d_p = Array3::from_shape_vec((r.d_p_shape[0], r.d_p_shape[1], r.d_p_shape[2]), r.d_p)
+            .unwrap();
+        let inds: Vec<(usize, usize)> = r
+            .inds_y
+            .iter()
+            .zip(r.inds_x.iter())
+            .map(|(&y, &x)| (y, x))
+            .collect();
+
+        let got = follow_flows_gpu(&d_p, &inds, r.niter, &device).unwrap();
+        assert_eq!(got.shape(), &[inds.len(), 2]);
+
+        for i in 0..inds.len() {
+            let expected_y = r.output[i];
+            let expected_x = r.output[inds.len() + i];
+            assert!(
+                (got[[i, 0]] - expected_y).abs() < 1e-5,
+                "point {i} y: got {}, expected {}",
+                got[[i, 0]],
+                expected_y
+            );
+            assert!(
+                (got[[i, 1]] - expected_x).abs() < 1e-5,
+                "point {i} x: got {}, expected {}",
+                got[[i, 1]],
+                expected_x
+            );
+        }
+    }
+
+    #[test]
     fn test_compute_masks_empty() {
         let dp = Array3::<f32>::zeros((2, 10, 10));
         let cellprob = Array2::<f32>::from_elem((10, 10), -1.0);
@@ -2841,6 +3903,72 @@ mod tests {
         assert!((flows[[1, 1, 3]] + 1.0).abs() < 1e-6);
         assert!((flows[[0, 2, 3]] + 0.7728456).abs() < 1e-6);
         assert!((flows[[1, 2, 3]] + 0.6345941).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_masks_to_flows_matches_python_gpu_fixture() {
+        let r = dynamics_reference().masks_to_flows_gpu;
+        assert_eq!(r.masks_shape, vec![5, 6]);
+        assert_eq!(r.output_shape, vec![2, 5, 6]);
+
+        let masks = Array2::from_shape_vec((r.masks_shape[0], r.masks_shape[1]), r.masks).unwrap();
+        let got = masks_to_flows(&masks).unwrap();
+        assert_eq!(got.shape(), r.output_shape.as_slice());
+
+        for (idx, (&got_v, &expected_v)) in got.iter().zip(r.output.iter()).enumerate() {
+            assert!(
+                (got_v - expected_v).abs() < 1e-5,
+                "flow element {idx}: got {got_v}, expected {expected_v}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_masks_to_flows_cuda_matches_python_gpu_fixture() {
+        let Ok(device) = candle_core::Device::new_cuda(0) else {
+            return;
+        };
+        let r = dynamics_reference().masks_to_flows_gpu;
+        let masks = Array2::from_shape_vec((r.masks_shape[0], r.masks_shape[1]), r.masks).unwrap();
+        let got = masks_to_flows_gpu(&masks, Some(&device), None).unwrap();
+        assert_eq!(got.shape(), r.output_shape.as_slice());
+
+        for (idx, (&got_v, &expected_v)) in got.iter().zip(r.output.iter()).enumerate() {
+            assert!(
+                (got_v - expected_v).abs() < 1e-5,
+                "flow element {idx}: got {got_v}, expected {expected_v}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_flow_errors_cuda_matches_cpu_flow_error_fixture() {
+        let Ok(device) = candle_core::Device::new_cuda(0) else {
+            return;
+        };
+        let r = dynamics_reference().masks_to_flows_gpu;
+        let masks = Array2::from_shape_vec((r.masks_shape[0], r.masks_shape[1]), r.masks).unwrap();
+        let mut d_p_net = Array3::from_shape_vec(
+            (r.output_shape[0], r.output_shape[1], r.output_shape[2]),
+            r.output,
+        )
+        .unwrap()
+        .mapv(|v| v * 5.0);
+        for ((c, y, x), v) in d_p_net.indexed_iter_mut() {
+            *v += ((c + y + x) % 5) as f32 * 0.01;
+        }
+
+        let (expected, _) = flow_error(&masks, &d_p_net).unwrap();
+        let got = flow_errors_gpu_cuda(&masks, &d_p_net, &device, None).unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (i, (&got_v, &expected_v)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got_v - expected_v).abs() < 1e-5,
+                "flow error {i}: got {got_v}, expected {expected_v}"
+            );
+        }
     }
 
     #[test]
