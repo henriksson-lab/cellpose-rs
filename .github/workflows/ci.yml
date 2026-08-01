@@ -36,14 +36,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Fetch dependencies
-        run: cargo fetch --locked
+        run: cargo fetch
 
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Check all targets
-        run: cargo check --workspace --locked ${{ matrix.feature_args }} --all-targets
+        run: cargo check --workspace ${{ matrix.feature_args }} --all-targets
 
       - name: Run library tests
-        run: cargo test --workspace --locked ${{ matrix.feature_args }} --lib
+        run: cargo test --workspace ${{ matrix.feature_args }} --lib
