@@ -776,8 +776,8 @@ fn read_strided_f32_tensor(
     }
 
     let zip_reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut zip = zip::ZipArchive::new(zip_reader)?;
-    let mut reader = zip.by_name(&info.path)?;
+    let mut zip = zip::ZipArchive::new(zip_reader).map_err(candle_core::Error::wrap)?;
+    let mut reader = zip.by_name(&info.path).map_err(candle_core::Error::wrap)?;
     let mut bytes = vec![0u8; info.storage_size * info.dtype.size_in_bytes()];
     reader.read_exact(&mut bytes)?;
 

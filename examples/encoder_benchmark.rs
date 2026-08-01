@@ -46,7 +46,7 @@ struct EncoderBenchmarkSummary {
     rss_peak_kb: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct EncoderTimingSummary {
     patch_embed_s: f64,
     pos_embed_s: f64,
@@ -79,7 +79,7 @@ struct EncoderTimingSummary {
     slowest_blocks: Vec<BlockTimingSummary>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct BlockTimingSummary {
     block_index: usize,
     total_s: f64,

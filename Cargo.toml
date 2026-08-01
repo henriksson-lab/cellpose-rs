@@ -42,9 +42,9 @@ natord = "1.0"
 zip = { version = "1.1", default-features = false, features = ["deflate"] }
 
 # Neural network (candle)
-candle-core = "0.8"
-candle-nn = "0.8"
-candle-transformers = "0.8"
+candle-core = { git = "https://github.com/mahogny/candle.git", branch = "stardist-integration" }
+candle-nn = { git = "https://github.com/mahogny/candle.git", branch = "stardist-integration" }
+candle-transformers = { git = "https://github.com/mahogny/candle.git", branch = "stardist-integration" }
 
 # Optional neural network backend prototype (Burn)
 burn = { version = "0.21", default-features = false, features = ["std"], optional = true }
@@ -79,10 +79,3 @@ criterion = { version = "0.5", features = ["html_reports"] }
 [[bench]]
 name = "benchmark"
 harness = false
-
-[patch.crates-io]
-candle-core = { path = "vendor/candle-core-0.8.4" }
-candle-kernels = { path = "vendor/candle-kernels-0.8.4" }
-candle-nn = { path = "vendor/candle-nn-0.8.4" }
-candle-transformers = { path = "vendor/candle-transformers-0.8.4" }
-cudarc = { path = "vendor/cudarc-0.13.9" }

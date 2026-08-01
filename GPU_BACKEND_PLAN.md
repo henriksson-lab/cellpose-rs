@@ -238,6 +238,105 @@ Implementation plan:
      - Full Rust masks benchmark should close most of the remaining
        `13.69s` Rust vs `10.05s` Python demo5 gap.
 
+## Current Focus: Remaining Encoder Gap
+
+Status as of 2026-07-30:
+
+- The local merged Candle branch at `/home/mahogny/github/claude/candle`
+  includes the SAM absolute-position batch broadcast fix.
+- The same branch now has a CUDA `Add3Inplace` implementation for SAM
+  decomposed relative-position attention and caches its NVRTC PTX compilation.
+- `ImageEncoderViTTiming` has been restored temporarily so we can keep
+  comparing the Candle encoder against the Python/PyTorch encoder.
+- Encoder-only batch-8 benchmark:
+  - Rust/Candle: `1.0189s` mean.
+  - Python/PyTorch: `0.9668s` mean.
+  - Rust/Python: `1.054x`.
+- Full demo5 benchmark:
+  - Rust/Candle: `5.495s`, peak RSS `1,502,204 KB`.
+  - Python/PyTorch: `5.089s`, peak RSS `2,057,444 KB`.
+  - Rust/Python: `1.080x`.
+- Relative-position attention is no longer the main gap:
+  - Rust detailed `attention_rel_pos_s`: `0.179s`.
+  - Python detailed `attention_rel_pos_s`: `0.166s`.
+
+Goal for this phase:
+
+- Close the remaining 5-8% speed gap without changing model math, mask
+  extraction behavior, thresholds, dtype policy, or accuracy/parity criteria.
+- Keep the changes PR-friendly for upstream Candle: first isolate a generally
+  useful Candle or Candle-transformers issue, then patch that issue with a
+  focused regression test or benchmark.
+
+Plan:
+
+1. Freeze the comparison baseline.
+   - Keep these files as the current reference artifacts:
+     `benchmark-results/rust-encoder-local-candle-add3-inplace-cached-batch8-runs5.json`,
+     `benchmark-results/rust-candle-demo5-local-candle-add3-inplace-cached.json`,
+     and `benchmark-results/python-encoder-current-batch8-runs5.json`.
+   - Record any new benchmark output under a new filename; do not overwrite the
+     baseline unless intentionally refreshing all comparisons.
+   - Always run with:
+     `CUDA_ROOT=/usr/local/cuda-12.8 CUDA_COMPUTE_CAP=75 CUDA_HOME=/usr/local/cuda-12.8 NVCC=/usr/local/cuda-12.8/bin/nvcc LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64:/usr/local/cuda-12.8/targets/x86_64-linux/lib:$LD_LIBRARY_PATH PATH=/usr/local/cuda-12.8/bin:$PATH`.
+
+2. Build a side-by-side encoder operation table.
+   - Extend or add an encoder comparison script that prints:
+     `op`, `rust_s`, `python_s`, `rust/python`.
+   - Compare at least:
+     `patch_embed`, absolute position add, window partition, window
+     unpartition, `norm1`, `qkv`, `qk matmul`, relative position add,
+     softmax, `av matmul`, projection, residual add, `norm2`, MLP `lin1`,
+     GELU, MLP `lin2`, MLP residual, and neck.
+   - Treat fully synchronized detailed timings as localization signals only.
+     Final decisions should use non-instrumented or minimally synchronized
+     microbenchmarks for the suspected op.
+
+3. Add focused Rust/Candle microbenchmarks for suspicious ops.
+   - Reuse real SAM tensor shapes from batch 8, tile size 256, window size 14,
+     embedding dim 1024, MLP dim 4096, and 16 heads.
+   - Start with likely remaining candidates:
+     layernorm, GELU, small/medium GEMM selection, tensor layout copies around
+     `permute`/`reshape`/`contiguous`, and neck conv/layernorm.
+   - Each microbenchmark should have a matching Python/Torch measurement with
+     identical shapes, dtype F32, warmup count, run count, and CUDA sync points.
+
+4. Classify the bottleneck before patching.
+   - If the loser is a generic Candle op, fix it in Candle-core or Candle-nn.
+   - If the loser is specific to SAM tensor layout, fix it in
+     `candle-transformers/src/models/segment_anything/image_encoder.rs`.
+   - If the loser only appears in full Cellpose inference and not in encoder
+     microbenchmarks, return to dynamics/postprocessing profiling before
+     changing Candle.
+
+5. Candidate fixes to investigate in order.
+   - LayerNorm CUDA kernel launch overhead or memory bandwidth for
+     `[batch_windows, 14, 14, 1024]` and `[batch, 32, 32, 1024]`.
+   - GELU implementation cost in the SAM MLP path.
+   - GEMM algorithm choice for QKV/projection/MLP shapes on `sm75`.
+   - Avoidable `contiguous` or layout materialization around attention window
+     partition/unpartition.
+   - Neck convolution and neck layernorm layout behavior.
+
+6. Acceptance criteria.
+   - Encoder-only batch-8 Rust/Python ratio is at or below `1.03x` on the
+     Quadro RTX 5000, or profiling shows the remaining gap is benchmark noise
+     or PyTorch library advantage outside Candle's practical control.
+   - Full demo5 Rust/Python ratio is at or below `1.05x`.
+   - Exact demo5 cell-count parity remains unchanged.
+   - Peak RSS remains below Python on the same run.
+   - Any upstreamable Candle fix has a focused test or benchmark that is not
+     Cellpose-specific.
+
+7. What not to do in this phase.
+   - Do not trade accuracy for speed.
+   - Do not change Cellpose thresholds or mask filtering.
+   - Do not switch dtype to BF16/FP16 on `sm75`.
+   - Do not remove the faithful Python-equivalent dynamics work unless a fresh
+     benchmark proves it is no longer relevant.
+   - Do not keep `ImageEncoderViTTiming` as a permanent public API unless we
+     deliberately decide it belongs upstream.
+
 Risks and constraints:
 
 - `grid_sample(align_corners=False)` parity is the highest-risk part. A fast

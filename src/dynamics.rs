@@ -759,7 +759,7 @@ impl candle_core::CustomOp3 for StepsInterpOp {
         l3: &candle_core::Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::backend::BackendStorage;
-        use candle_core::cuda_backend::cudarc::driver::{LaunchAsync, LaunchConfig};
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle_core::cuda_backend::cudarc::nvrtc;
         use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice, WrapErr};
 
@@ -857,29 +857,25 @@ extern "C" __global__ void cellpose_steps_interp_f32(
         };
 
         let dev = s1.device();
-        let cuda_dev = dev.cuda_device();
-        if !cuda_dev.has_func(MODULE_NAME, FUNC_NAME) {
-            let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?;
-            cuda_dev.load_ptx(ptx, MODULE_NAME, &[FUNC_NAME]).w()?;
-        }
-        let func = cuda_dev.get_func(MODULE_NAME, FUNC_NAME).ok_or_else(|| {
-            candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{FUNC_NAME}"))
-        })?;
+        let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?.to_src();
+        let func = dev.get_or_load_custom_func(FUNC_NAME, MODULE_NAME, &ptx)?;
 
-        let out = cuda_dev.alloc_zeros::<f32>(self.n * 2).w()?;
+        let out = dev.alloc_zeros::<f32>(self.n * 2)?;
         if self.n > 0 {
             let cfg = LaunchConfig::for_num_elems(self.n as u32);
-            let params = (
-                &d_p,
-                &inds_y,
-                &inds_x,
-                &out,
+            let mut builder = func.builder();
+            builder.arg(&d_p);
+            builder.arg(&inds_y);
+            builder.arg(&inds_x);
+            builder.arg(&out);
+            candle_core::builder_arg!(
+                builder,
                 self.n as u32,
                 self.h as u32,
                 self.w as u32,
-                self.niter as u32,
+                self.niter as u32
             );
-            unsafe { func.launch(cfg, params) }.w()?;
+            unsafe { builder.launch(cfg) }.w()?;
         }
 
         Ok((
@@ -1077,7 +1073,7 @@ impl candle_core::CustomOp1 for MasksToFlowsGpuOp {
         layout: &candle_core::Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::backend::BackendStorage;
-        use candle_core::cuda_backend::cudarc::driver::{LaunchAsync, LaunchConfig};
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle_core::cuda_backend::cudarc::nvrtc;
         use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice, WrapErr};
 
@@ -1160,57 +1156,47 @@ extern "C" __global__ void cellpose_scatter_flows_f32(
         };
 
         let dev = storage.device();
-        let cuda_dev = dev.cuda_device();
-        if !cuda_dev.has_func(MODULE_NAME, DIFFUSE_FUNC) {
-            let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?;
-            cuda_dev
-                .load_ptx(ptx, MODULE_NAME, &[DIFFUSE_FUNC, SCATTER_FUNC])
-                .w()?;
-        }
-        let diffuse = cuda_dev
-            .get_func(MODULE_NAME, DIFFUSE_FUNC)
-            .ok_or_else(|| {
-                candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{DIFFUSE_FUNC}"))
-            })?;
-        let scatter = cuda_dev
-            .get_func(MODULE_NAME, SCATTER_FUNC)
-            .ok_or_else(|| {
-                candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{SCATTER_FUNC}"))
-            })?;
+        let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?.to_src();
+        let diffuse = dev.get_or_load_custom_func(DIFFUSE_FUNC, MODULE_NAME, &ptx)?;
+        let scatter = dev.get_or_load_custom_func(SCATTER_FUNC, MODULE_NAME, &ptx)?;
 
-        let mut t_src = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
-        let mut t_dst = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
+        let mut t_src = dev.alloc_zeros::<f64>(self.n_pix)?;
+        let mut t_dst = dev.alloc_zeros::<f64>(self.n_pix)?;
         if self.n_pix > 0 {
             let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
             for _ in 0..self.n_iter {
-                let params = (
-                    &t_src,
-                    &t_dst,
-                    &meta,
+                let mut builder = diffuse.builder();
+                builder.arg(&t_src);
+                builder.arg(&t_dst);
+                builder.arg(&meta);
+                candle_core::builder_arg!(
+                    builder,
                     self.n_pix as u32,
                     self.nb_offset as u32,
-                    self.is_center_offset as u32,
+                    self.is_center_offset as u32
                 );
-                unsafe { diffuse.clone().launch(cfg, params) }.w()?;
+                unsafe { builder.launch(cfg) }.w()?;
                 std::mem::swap(&mut t_src, &mut t_dst);
             }
         }
 
-        let out = cuda_dev.alloc_zeros::<f32>(2 * self.h * self.w).w()?;
+        let out = dev.alloc_zeros::<f32>(2 * self.h * self.w)?;
         if self.n_pix > 0 {
             let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
-            let params = (
-                &t_src,
-                &meta,
-                &out,
+            let mut builder = scatter.builder();
+            builder.arg(&t_src);
+            builder.arg(&meta);
+            builder.arg(&out);
+            candle_core::builder_arg!(
+                builder,
                 self.n_pix as u32,
                 self.h as u32,
                 self.w as u32,
                 self.grad_offset as u32,
                 self.pix_y_offset as u32,
-                self.pix_x_offset as u32,
+                self.pix_x_offset as u32
             );
-            unsafe { scatter.launch(cfg, params) }.w()?;
+            unsafe { builder.launch(cfg) }.w()?;
         }
 
         Ok((
@@ -1261,7 +1247,7 @@ impl candle_core::CustomOp2 for FlowErrorsGpuOp {
         l2: &candle_core::Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::backend::BackendStorage;
-        use candle_core::cuda_backend::cudarc::driver::{LaunchAsync, LaunchConfig};
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle_core::cuda_backend::cudarc::nvrtc;
         use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice, WrapErr};
 
@@ -1405,73 +1391,61 @@ extern "C" __global__ void cellpose_flow_error_finish_f32(
         };
 
         let dev = s1.device();
-        let cuda_dev = dev.cuda_device();
-        if !cuda_dev.has_func(MODULE_NAME, DIFFUSE_FUNC) {
-            let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?;
-            cuda_dev
-                .load_ptx(ptx, MODULE_NAME, &[DIFFUSE_FUNC, ACCUM_FUNC, FINISH_FUNC])
-                .w()?;
-        }
-        let diffuse = cuda_dev
-            .get_func(MODULE_NAME, DIFFUSE_FUNC)
-            .ok_or_else(|| {
-                candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{DIFFUSE_FUNC}"))
-            })?;
-        let accumulate = cuda_dev.get_func(MODULE_NAME, ACCUM_FUNC).ok_or_else(|| {
-            candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{ACCUM_FUNC}"))
-        })?;
-        let finish = cuda_dev.get_func(MODULE_NAME, FINISH_FUNC).ok_or_else(|| {
-            candle_core::Error::Msg(format!("unknown function {MODULE_NAME}::{FINISH_FUNC}"))
-        })?;
+        let ptx = nvrtc::compile_ptx(CUDA_SRC).w()?.to_src();
+        let diffuse = dev.get_or_load_custom_func(DIFFUSE_FUNC, MODULE_NAME, &ptx)?;
+        let accumulate = dev.get_or_load_custom_func(ACCUM_FUNC, MODULE_NAME, &ptx)?;
+        let finish = dev.get_or_load_custom_func(FINISH_FUNC, MODULE_NAME, &ptx)?;
 
-        let mut t_src = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
-        let mut t_dst = cuda_dev.alloc_zeros::<f64>(self.n_pix).w()?;
+        let mut t_src = dev.alloc_zeros::<f64>(self.n_pix)?;
+        let mut t_dst = dev.alloc_zeros::<f64>(self.n_pix)?;
         if self.n_pix > 0 {
             let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
             for _ in 0..self.n_iter {
-                let params = (
-                    &t_src,
-                    &t_dst,
-                    &meta,
+                let mut builder = diffuse.builder();
+                builder.arg(&t_src);
+                builder.arg(&t_dst);
+                builder.arg(&meta);
+                candle_core::builder_arg!(
+                    builder,
                     self.n_pix as u32,
                     self.nb_offset as u32,
-                    self.is_center_offset as u32,
+                    self.is_center_offset as u32
                 );
-                unsafe { diffuse.clone().launch(cfg, params) }.w()?;
+                unsafe { builder.launch(cfg) }.w()?;
                 std::mem::swap(&mut t_src, &mut t_dst);
             }
         }
 
-        let sums = cuda_dev.alloc_zeros::<f64>(self.n_masks).w()?;
+        let sums = dev.alloc_zeros::<f64>(self.n_masks)?;
         if self.n_pix > 0 && self.n_masks > 0 {
             let cfg = LaunchConfig::for_num_elems(self.n_pix as u32);
-            let params = (
-                &t_src,
-                &meta,
-                &d_p_net,
-                &sums,
+            let mut builder = accumulate.builder();
+            builder.arg(&t_src);
+            builder.arg(&meta);
+            builder.arg(&d_p_net);
+            builder.arg(&sums);
+            candle_core::builder_arg!(
+                builder,
                 self.n_pix as u32,
                 self.h as u32,
                 self.w as u32,
                 self.grad_offset as u32,
                 self.pix_y_offset as u32,
                 self.pix_x_offset as u32,
-                self.label_offset as u32,
+                self.label_offset as u32
             );
-            unsafe { accumulate.launch(cfg, params) }.w()?;
+            unsafe { builder.launch(cfg) }.w()?;
         }
 
-        let out = cuda_dev.alloc_zeros::<f32>(self.n_masks).w()?;
+        let out = dev.alloc_zeros::<f32>(self.n_masks)?;
         if self.n_masks > 0 {
             let cfg = LaunchConfig::for_num_elems(self.n_masks as u32);
-            let params = (
-                &sums,
-                &meta,
-                &out,
-                self.n_masks as u32,
-                self.count_offset as u32,
-            );
-            unsafe { finish.launch(cfg, params) }.w()?;
+            let mut builder = finish.builder();
+            builder.arg(&sums);
+            builder.arg(&meta);
+            builder.arg(&out);
+            candle_core::builder_arg!(builder, self.n_masks as u32, self.count_offset as u32);
+            unsafe { builder.launch(cfg) }.w()?;
         }
 
         Ok((
