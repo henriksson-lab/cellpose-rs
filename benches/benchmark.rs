@@ -2,8 +2,9 @@
 //!
 //! Benchmarks the same operations as bench_python.py for comparison.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use ndarray::{Array2, Array3};
+use std::hint::black_box;
 
 /// Generate a synthetic labeled mask image with `n_cells` circular cells.
 fn make_synthetic_masks(h: usize, w: usize, n_cells: usize) -> Array2<i32> {

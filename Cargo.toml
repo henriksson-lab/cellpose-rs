@@ -17,10 +17,10 @@ num-traits = "0.2"
 
 # Image I/O
 image = "0.25"
-tiff = "0.9"
+tiff = "0.11"
 
 # Image processing
-imageproc = "0.25"
+imageproc = "0.27"
 rustfft = "6.4"
 
 # Error handling
@@ -30,7 +30,7 @@ thiserror = "2"
 log = "0.4"
 
 # Progress bars
-indicatif = "0.17"
+indicatif = "0.18"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -39,7 +39,7 @@ serde_json = "1"
 # File handling
 glob = "0.3"
 natord = "1.0"
-zip = { version = "1.1", default-features = false, features = ["deflate"] }
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
 
 # Neural network (candle)
 candle-core = { git = "https://github.com/mahogny/candle.git", branch = "stardist-integration" }
@@ -49,6 +49,7 @@ candle-transformers = { git = "https://github.com/mahogny/candle.git", branch = 
 # Optional neural network backend prototype (Burn)
 burn = { version = "0.21", default-features = false, features = ["std"], optional = true }
 burn-cuda = { version = "0.21", optional = true }
+cudarc = { version = "0.19.9", default-features = false, features = ["cuda-12000"], optional = true }
 
 # HTTP for model download
 reqwest = { version = "0.12", features = ["blocking"] }
@@ -60,7 +61,7 @@ rand = "0.9"
 rayon = "1.10"
 
 # Download with progress
-hf-hub = "0.4"
+hf-hub = "1"
 
 [features]
 default = []
@@ -68,13 +69,13 @@ cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
 burn = ["dep:burn"]
-burn-cuda = ["burn", "burn/cuda", "dep:burn-cuda"]
+burn-cuda = ["burn", "burn/cuda", "dep:burn-cuda", "dep:cudarc"]
 burn-ndarray = ["burn", "burn/ndarray"]
 burn-wgpu = ["burn", "burn/wgpu"]
 
 [dev-dependencies]
 approx = "0.5"
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "benchmark"

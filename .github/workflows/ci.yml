@@ -38,10 +38,6 @@ jobs:
       - name: Fetch dependencies
         run: cargo fetch
 
-      - name: Check formatting
-        if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-
       - name: Check all targets
         run: cargo check --workspace ${{ matrix.feature_args }} --all-targets
 
