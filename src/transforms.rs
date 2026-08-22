@@ -552,12 +552,13 @@ impl Default for NormalizeParams {
 
 /// Convert an image to standard format with channels last.
 ///
-/// Output always has 3 channels (zero-padded if fewer, truncated if more).
+/// Output keeps the provided channel count, truncating only when more than
+/// three channels are supplied.
 ///
-/// - 2D input (H, W) -> (H, W, 3) with grayscale in channel 0
-/// - 3D input (H, W, C) or (C, H, W) → (H, W, 3)
-/// - 3D do_3d with z_axis → (Z, H, W, 3) via convert_image_3d
-/// - 4D input (N, H, W, C) → (N, H, W, 3)
+/// - 2D input (H, W) -> (H, W, 1)
+/// - 3D input (H, W, C) or (C, H, W) -> (H, W, C.min(3))
+/// - 3D do_3d with z_axis -> (Z, H, W, C.min(3)) via convert_image_3d
+/// - 4D input (N, H, W, C) -> (N, H, W, C.min(3))
 pub fn convert_image(
     x: &ArrayD<f32>,
     channel_axis: Option<usize>,
@@ -576,7 +577,14 @@ pub fn convert_image(
         ));
     }
 
-    // If channel_axis is specified, put it last and pad/truncate to 3
+    if ndim < 2 || ndim > 4 {
+        return Err(CellposeError::Shape(format!(
+            "Input image must have 2, 3, or 4 dimensions, input shape: {:?}, ndim={ndim}",
+            x.shape()
+        )));
+    }
+
+    // If channel_axis is specified, put it last and truncate only if needed.
     if let Some(ch_ax) = channel_axis {
         if ndim == 2 {
             return Err(CellposeError::Shape(
@@ -588,9 +596,9 @@ pub fn convert_image(
 
     match ndim {
         2 => {
-            // Grayscale → 3-channel
+            // Grayscale -> singleton channel.
             let (h, w) = (x.shape()[0], x.shape()[1]);
-            let mut out = ArrayD::<f32>::zeros(IxDyn(&[h, w, 3]));
+            let mut out = ArrayD::<f32>::zeros(IxDyn(&[h, w, 1]));
             out.slice_mut(s![.., .., 0]).assign(&x.slice(s![.., ..]));
             Ok(out)
         }
@@ -604,16 +612,10 @@ pub fn convert_image(
             } else {
                 x.clone()
             };
-            pad_or_truncate_channels(&x_reordered)
+            truncate_channels(&x_reordered)
         }
-        4 => {
-            // Batch: (N, H, W, C)
-            pad_or_truncate_channels(x)
-        }
-        _ => Err(CellposeError::Shape(format!(
-            "Unexpected image shape with {} dimensions",
-            ndim
-        ))),
+        4 => truncate_channels(x),
+        _ => unreachable!("ndim was validated above"),
     }
 }
 
@@ -707,10 +709,11 @@ fn convert_image_3d(
     z_axis: Option<usize>,
 ) -> Result<ArrayD<f32>> {
     let ndim = x.ndim();
-    if ndim < 3 {
-        return Err(CellposeError::Shape(
-            "3D image must have at least 3 dimensions".into(),
-        ));
+    if ndim < 3 || ndim > 4 {
+        return Err(CellposeError::Shape(format!(
+            "Input image must have 3 or 4 dimensions, input shape: {:?}, ndim={ndim}",
+            x.shape()
+        )));
     }
 
     let z_axis = z_axis
@@ -718,7 +721,7 @@ fn convert_image_3d(
     let z_axis = checked_axis(z_axis, ndim, "z_axis")?;
 
     if ndim == 3 {
-        // Grayscale 3D: add channel dim
+        // Grayscale 3D: add singleton channel dim.
         let shape = x.shape();
         let nz = shape[z_axis];
         // Reorder so z is first
@@ -727,7 +730,7 @@ fn convert_image_3d(
         axes.insert(0, z_axis);
         let x = x.clone().permuted_axes(IxDyn(&axes));
         let (h, w) = (x.shape()[1], x.shape()[2]);
-        let mut out = ArrayD::<f32>::zeros(IxDyn(&[nz, h, w, 3]));
+        let mut out = ArrayD::<f32>::zeros(IxDyn(&[nz, h, w, 1]));
         for z in 0..nz {
             out.slice_mut(s![z, .., .., 0])
                 .assign(&x.slice(s![z, .., ..]));
@@ -754,12 +757,9 @@ fn convert_image_3d(
         // Reorder to (Z, H, W, C)
         let perm = [z_axis, spatial[0], spatial[1], channel_axis];
         let x = x.clone().permuted_axes(IxDyn(&perm));
-        pad_or_truncate_channels(&x)
+        truncate_channels(&x)
     } else {
-        Err(CellposeError::Shape(format!(
-            "3D image must have 3 or 4 dimensions, got {}",
-            ndim
-        )))
+        unreachable!("ndim was validated above")
     }
 }
 
@@ -1009,7 +1009,7 @@ pub fn resize_image(
     }
 
     let ndim = img0.ndim();
-    if (ndim > 2 && no_channels) || (ndim == 4 && !no_channels) {
+    if (ndim == 3 && no_channels) || (ndim == 4 && !no_channels) {
         let n = img0.shape()[0];
         let mut resized: Option<ArrayD<f32>> = None;
         for i in 0..n {
@@ -1041,6 +1041,44 @@ pub fn resize_image(
     } else {
         resize_safe(img0, ly, lx)
     }
+}
+
+/// Resize a 3D volume, optionally with a trailing channel axis.
+pub fn resize_image_3d(
+    img: &ArrayD<f32>,
+    shape: [usize; 3],
+    no_channels: bool,
+) -> Result<ArrayD<f32>> {
+    let [lz_out, ly_out, lx_out] = shape;
+    let ndim = img.ndim();
+    if (no_channels && ndim != 3) || (!no_channels && ndim != 4) {
+        return Err(CellposeError::Shape(format!(
+            "resize_image_3d expected {}D input, got {}D",
+            if no_channels { 3 } else { 4 },
+            ndim
+        )));
+    }
+
+    let in_shape = img.shape();
+    let (lz, ly, lx) = (in_shape[0], in_shape[1], in_shape[2]);
+    let mut resized = if ly_out != ly || lx_out != lx {
+        resize_image(img, Some(ly_out), Some(lx_out), None, no_channels)?
+    } else {
+        img.clone()
+    };
+
+    if lz_out != lz {
+        let perm = if no_channels {
+            vec![1, 0, 2]
+        } else {
+            vec![1, 0, 2, 3]
+        };
+        let transposed = resized.clone().permuted_axes(IxDyn(&perm));
+        let z_resized = resize_image(&transposed, Some(lz_out), Some(lx_out), None, no_channels)?;
+        resized = z_resized.permuted_axes(IxDyn(&perm));
+    }
+
+    Ok(resized)
 }
 
 // ─── Training augmentation ──────────────────────────────────────────────────
@@ -1668,23 +1706,21 @@ fn reorder_channel_last(x: &ArrayD<f32>, ch_ax: usize) -> Result<ArrayD<f32>> {
     perm.remove(ch_ax);
     perm.push(ch_ax);
     let reordered = x.clone().permuted_axes(IxDyn(&perm));
-    pad_or_truncate_channels(&reordered)
+    truncate_channels(&reordered)
 }
 
-fn pad_or_truncate_channels(x: &ArrayD<f32>) -> Result<ArrayD<f32>> {
+fn truncate_channels(x: &ArrayD<f32>) -> Result<ArrayD<f32>> {
     let ndim = x.ndim();
     let nchan = x.shape()[ndim - 1];
-    if nchan == 3 {
+    if nchan <= 3 {
         return Ok(x.clone());
     }
 
     let mut new_shape: Vec<usize> = x.shape().to_vec();
     new_shape[ndim - 1] = 3;
     let mut out = ArrayD::<f32>::zeros(IxDyn(&new_shape));
-    let copy_c = nchan.min(3);
 
-    // Copy channels
-    for c in 0..copy_c {
+    for c in 0..3 {
         let src = x.index_axis(Axis(ndim - 1), c);
         let mut dst = out.index_axis_mut(Axis(ndim - 1), c);
         dst.assign(&src);
@@ -2250,13 +2286,13 @@ mod tests {
     fn test_convert_image_2d() {
         let img = ArrayD::from_elem(IxDyn(&[64, 64]), 1.0f32);
         let out = convert_image(&img, None, None, false).unwrap();
-        assert_eq!(out.shape(), &[64, 64, 3]);
+        assert_eq!(out.shape(), &[64, 64, 1]);
     }
 
     #[test]
     fn test_convert_image_3chan() {
         let img = ArrayD::from_elem(IxDyn(&[64, 64, 3]), 1.0f32);
-        let out = convert_image(&img, None, None, false).unwrap();
+        let out = convert_image(&img, Some(2), None, false).unwrap();
         assert_eq!(out.shape(), &[64, 64, 3]);
     }
 
@@ -2264,7 +2300,33 @@ mod tests {
     fn test_convert_image_chan_first() {
         let img = ArrayD::from_elem(IxDyn(&[2, 64, 64]), 1.0f32);
         let out = convert_image(&img, None, None, false).unwrap();
-        assert_eq!(out.shape(), &[64, 64, 3]);
+        assert_eq!(out.shape(), &[64, 64, 2]);
+    }
+
+    #[test]
+    fn test_convert_image_truncates_only_extra_channels() {
+        let img = ArrayD::from_shape_vec(
+            IxDyn(&[2, 2, 4]),
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ],
+        )
+        .unwrap();
+        let out = convert_image(&img, Some(2), None, false).unwrap();
+        assert_eq!(out.shape(), &[2, 2, 3]);
+        assert_eq!(out[IxDyn(&[0, 0, 0])], 1.0);
+        assert_eq!(out[IxDyn(&[0, 0, 2])], 3.0);
+    }
+
+    #[test]
+    fn test_convert_image_3d_requires_explicit_z_axis() {
+        let img = ArrayD::from_elem(IxDyn(&[3, 4, 5]), 1.0f32);
+        let err = convert_image(&img, None, None, true).unwrap_err();
+        assert!(err.to_string().contains("z_axis must be specified"));
+
+        let out = convert_image(&img, None, Some(0), true).unwrap();
+        assert_eq!(out.shape(), &[3, 4, 5, 1]);
     }
 
     #[test]
@@ -2667,6 +2729,22 @@ mod tests {
         let resized = resize_image(&stack, Some(8), Some(10), None, true).unwrap();
         assert_eq!(resized.shape(), &[3, 8, 10]);
         assert_eq!(resized[IxDyn(&[2, 4, 5])], 2.0);
+    }
+
+    #[test]
+    fn test_resize_image_3d_resizes_yx_then_z_with_channels() {
+        let img = ArrayD::from_elem(IxDyn(&[2, 3, 4, 2]), 5.0f32);
+        let resized = resize_image_3d(&img, [4, 6, 8], false).unwrap();
+        assert_eq!(resized.shape(), &[4, 6, 8, 2]);
+        assert_eq!(resized[IxDyn(&[3, 5, 7, 1])], 5.0);
+    }
+
+    #[test]
+    fn test_resize_image_3d_resizes_no_channel_volume() {
+        let img = ArrayD::from_elem(IxDyn(&[2, 3, 4]), 7.0f32);
+        let resized = resize_image_3d(&img, [4, 6, 8], true).unwrap();
+        assert_eq!(resized.shape(), &[4, 6, 8]);
+        assert_eq!(resized[IxDyn(&[3, 5, 7])], 7.0);
     }
 
     #[test]

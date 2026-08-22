@@ -9,17 +9,20 @@ use ndarray::{s, Array2, Array3, Array4, ArrayD, IxDyn};
 use serde::Serialize;
 
 #[cfg(feature = "burn")]
-use crate::burn_backend::BurnCpsamModel;
+use crate::burn_backend::{BurnCpdinoModel, BurnCpsamModel};
 use crate::core::{self, InferenceBatchOutput, InferenceNetwork, ProgressFn, RunNetTiming};
 use crate::dynamics;
 use crate::error::{CellposeError, Result};
-use crate::network::{Transformer, TransformerConfig};
+use crate::network::{ModelFamily, Transformer, TransformerConfig};
 use crate::plot;
 use crate::transforms::{self, NormalizeParams};
 use crate::utils;
 
-/// Built-in Cellpose-SAM model names.
-pub const MODEL_NAMES: &[&str] = &["cpsam"];
+/// Built-in CP4 model names accepted by the Python API.
+pub const MODEL_NAMES: &[&str] = &["cpsam_v2", "cpdino", "cpdino-vitb", "cpsam"];
+
+/// Default built-in Cellpose model name.
+pub const DEFAULT_MODEL_NAME: &str = "cpsam_v2";
 
 /// Name of the GUI/CLI user-model list file in the Cellpose model directory.
 pub const MODEL_LIST_FILENAME: &str = "gui_models.txt";
@@ -103,7 +106,7 @@ impl Default for CellposeModelOptions {
     fn default() -> Self {
         Self {
             gpu: false,
-            pretrained_model: Some(PathBuf::from("cpsam")),
+            pretrained_model: Some(PathBuf::from(DEFAULT_MODEL_NAME)),
             model_type: None,
             diam_mean: None,
             device: None,
@@ -219,24 +222,33 @@ pub fn as_python_eval_batch(outputs: &[EvalOutput]) -> PythonEvalBatch<'_> {
 }
 
 /// Rust snake_case equivalent of Python `model_path`.
-///
-/// Cellpose v4 only has the built-in `cpsam` model here, so the arguments are
-/// accepted for API parity and ignored just like Python delegates all calls to
-/// `cache_CPSAM_model_path`.
-pub fn model_path(_model_type: &str, _model_index: usize) -> Result<PathBuf> {
-    cache_cpsam_model_path()
+pub fn model_path(model_type: &str, _model_index: usize) -> Result<PathBuf> {
+    cache_model_path(model_type)
 }
 
 /// Rust snake_case equivalent of Python `cache_CPSAM_model_path`.
 pub fn cache_cpsam_model_path() -> Result<PathBuf> {
+    cache_model_path("cpsam")
+}
+
+/// Cache the current default built-in model.
+pub fn cache_default_model_path() -> Result<PathBuf> {
+    cache_model_path(DEFAULT_MODEL_NAME)
+}
+
+/// Rust snake_case equivalent of upstream Python `cache_model_path`.
+pub fn cache_model_path(model_name: &str) -> Result<PathBuf> {
+    let family = ModelFamily::from_model_name(model_name)
+        .ok_or_else(|| CellposeError::Model(format!("model file not recognized: {model_name}")))?;
+    let canonical = family.canonical_model_name();
     let model_dir = crate::network::default_model_dir();
     std::fs::create_dir_all(&model_dir)?;
-    let cached_file = crate::network::default_model_path();
+    let cached_file = crate::network::model_path_for_name(canonical);
     if cached_file.exists() {
         return Ok(cached_file);
     }
 
-    crate::network::download_model(false).map_err(|e| {
+    crate::network::download_model_named(canonical, false).map_err(|e| {
         CellposeError::Io(std::io::Error::new(
             std::io::ErrorKind::Other,
             e.to_string(),
@@ -270,24 +282,24 @@ fn resolve_pretrained_model_path(pretrained_model: &Path) -> Result<PathBuf> {
     }
 
     let model_name = pretrained_model.to_string_lossy();
-    let mut all_models: Vec<String> = MODEL_NAMES.iter().map(|name| (*name).to_string()).collect();
-    all_models.extend(get_user_models()?);
+    let model_name = model_name.as_ref();
+    let model_family = ModelFamily::from_model_name(model_name);
+    let user_models = get_user_models()?;
 
-    let resolved = if all_models.iter().any(|name| name == model_name.as_ref()) {
-        crate::network::default_model_dir().join(model_name.as_ref())
+    if model_family.is_some() {
+        return cache_model_path(model_name);
+    } else if user_models.iter().any(|name| name == model_name) {
+        let resolved = crate::network::default_model_dir().join(model_name);
+        if resolved.exists() {
+            Ok(resolved)
+        } else {
+            Err(CellposeError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("model file not recognized: {}", resolved.display()),
+            )))
+        }
     } else {
-        crate::network::default_model_path()
-    };
-
-    if resolved.exists() {
-        Ok(resolved)
-    } else if resolved.file_name().and_then(|name| name.to_str()) == Some("cpsam") {
-        cache_cpsam_model_path()
-    } else {
-        Err(CellposeError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("model file not recognized: {}", resolved.display()),
-        )))
+        cache_model_path(DEFAULT_MODEL_NAME)
     }
 }
 
@@ -296,6 +308,8 @@ pub enum CellposeNetwork {
     Candle(Transformer),
     #[cfg(feature = "burn")]
     Burn(BurnCpsamModel),
+    #[cfg(feature = "burn")]
+    BurnDino(BurnCpdinoModel),
 }
 
 impl CellposeNetwork {
@@ -303,7 +317,7 @@ impl CellposeNetwork {
         match self {
             Self::Candle(net) => net.dtype(),
             #[cfg(feature = "burn")]
-            Self::Burn(_) => candle_core::DType::F32,
+            Self::Burn(_) | Self::BurnDino(_) => candle_core::DType::F32,
         }
     }
 
@@ -311,7 +325,7 @@ impl CellposeNetwork {
         match self {
             Self::Candle(net) => net.execution_dtype(),
             #[cfg(feature = "burn")]
-            Self::Burn(_) => candle_core::DType::F32,
+            Self::Burn(_) | Self::BurnDino(_) => candle_core::DType::F32,
         }
     }
 
@@ -319,7 +333,7 @@ impl CellposeNetwork {
         match self {
             Self::Candle(net) => format!("{:?}", net.device()),
             #[cfg(feature = "burn")]
-            Self::Burn(_) => {
+            Self::Burn(_) | Self::BurnDino(_) => {
                 #[cfg(feature = "burn-cuda")]
                 {
                     "BurnCuda(default)".to_string()
@@ -340,7 +354,9 @@ impl CellposeNetwork {
         match self {
             Self::Candle(net) => net.device(),
             #[cfg(feature = "burn")]
-            Self::Burn(_) => panic!("Burn backend does not expose a Candle device"),
+            Self::Burn(_) | Self::BurnDino(_) => {
+                panic!("Burn backend does not expose a Candle device")
+            }
         }
     }
 
@@ -348,7 +364,7 @@ impl CellposeNetwork {
         match self {
             Self::Candle(net) => Ok(net),
             #[cfg(feature = "burn")]
-            Self::Burn(_) => Err(CellposeError::Model(
+            Self::Burn(_) | Self::BurnDino(_) => Err(CellposeError::Model(
                 "this evaluation mode still requires the Candle backend".to_string(),
             )),
         }
@@ -361,6 +377,8 @@ impl InferenceNetwork for CellposeNetwork {
             Self::Candle(net) => net.output_channels(),
             #[cfg(feature = "burn")]
             Self::Burn(net) => net.output_channels(),
+            #[cfg(feature = "burn")]
+            Self::BurnDino(net) => net.output_channels(),
         }
     }
 
@@ -373,13 +391,15 @@ impl InferenceNetwork for CellposeNetwork {
             Self::Candle(net) => net.forward_tiles(tiles, timing),
             #[cfg(feature = "burn")]
             Self::Burn(net) => net.forward_tiles(tiles, timing),
+            #[cfg(feature = "burn")]
+            Self::BurnDino(net) => net.forward_tiles(tiles, timing),
         }
     }
 }
 
 /// Main Cellpose model for cell/nucleus segmentation.
 pub struct CellposeModel {
-    /// The underlying ViT-SAM transformer network.
+    /// The underlying CP4 transformer-family network.
     pub net: CellposeNetwork,
     /// Compute device.
     pub device: core::Device,
@@ -387,6 +407,8 @@ pub struct CellposeModel {
     pub gpu: bool,
     /// Resolved pretrained model path/name, matching Python `self.pretrained_model`.
     pub pretrained_model: PathBuf,
+    /// CP4 model family inferred from the checkpoint.
+    pub model_family: ModelFamily,
     /// Default cell diameter for rescaling.
     pub diam_mean: f32,
     /// Whether bfloat16 inference was requested, matching Python's constructor flag.
@@ -421,7 +443,7 @@ impl CellposeModel {
         )
     }
 
-    /// Create a new CellposeModel with Python's default `pretrained_model="cpsam"`.
+    /// Create a new CellposeModel with Python's default pretrained model.
     pub fn new_default(device: core::Device, config: Option<TransformerConfig>) -> Result<Self> {
         Self::new(Path::new("cpsam"), device, config)
     }
@@ -467,9 +489,17 @@ impl CellposeModel {
         let backend = backend.resolve()?;
         let config = config.unwrap_or_default();
         let model_path = resolve_pretrained_model_path(model_path)?;
+        let model_family = crate::network::inspect_checkpoint_model_family(&model_path)
+            .map_err(|e| CellposeError::Model(format!("Failed to inspect model family: {}", e)))?;
 
         let (net, diam_mean) = match backend {
             InferenceBackend::Candle => {
+                if model_family.is_dino() {
+                    return Err(CellposeError::Model(format!(
+                        "{} checkpoints are recognized but CPDINO execution requires the Burn backend",
+                        model_family.canonical_model_name()
+                    )));
+                }
                 let candle_device = device.try_to_candle()?;
                 let dtype = if use_bfloat16 && device.supports_bfloat16() {
                     candle_core::DType::BF16
@@ -489,16 +519,33 @@ impl CellposeModel {
             InferenceBackend::Burn => {
                 #[cfg(feature = "burn")]
                 {
-                    let net = crate::burn_backend::load_cpsam_model(&model_path, config.clone())
-                        .map_err(|e| {
-                            CellposeError::Model(format!("Failed to load Burn model: {}", e))
+                    if model_family.is_dino() {
+                        let net = BurnCpdinoModel::new(&model_path, model_family, config.clone())
+                            .map_err(|e| {
+                            CellposeError::Model(format!("Failed to load Burn CPDINO model: {}", e))
                         })?;
-                    let diam_mean = net
-                        .weights
-                        .tensor("diam_mean")
-                        .and_then(|tensor| tensor.data.first().copied())
-                        .unwrap_or(30.0);
-                    (CellposeNetwork::Burn(net), diam_mean)
+                        let diam_mean = net
+                            .weights
+                            .tensor("diam_mean")
+                            .and_then(|tensor| tensor.data.first().copied())
+                            .unwrap_or(30.0);
+                        (CellposeNetwork::BurnDino(net), diam_mean)
+                    } else {
+                        let net =
+                            crate::burn_backend::load_cpsam_model(&model_path, config.clone())
+                                .map_err(|e| {
+                                    CellposeError::Model(format!(
+                                        "Failed to load Burn model: {}",
+                                        e
+                                    ))
+                                })?;
+                        let diam_mean = net
+                            .weights
+                            .tensor("diam_mean")
+                            .and_then(|tensor| tensor.data.first().copied())
+                            .unwrap_or(30.0);
+                        (CellposeNetwork::Burn(net), diam_mean)
+                    }
                 }
                 #[cfg(not(feature = "burn"))]
                 {
@@ -513,6 +560,7 @@ impl CellposeModel {
             gpu: device != core::Device::Cpu,
             device,
             pretrained_model: model_path,
+            model_family,
             diam_mean,
             use_bfloat16,
             backend,
@@ -538,6 +586,7 @@ impl CellposeModel {
             gpu: device != core::Device::Cpu,
             device,
             pretrained_model: PathBuf::new(),
+            model_family: ModelFamily::Cpsam,
             diam_mean,
             use_bfloat16,
             backend: InferenceBackend::Candle,
@@ -597,9 +646,10 @@ impl CellposeModel {
         // Stack dimension: Python core.run_net expects (Lz, Ly, Lx, nchan).
         let t0 = Instant::now();
         let mut img_stack = Array4::<f32>::zeros((1, ly, lx, 3));
+        let nchan = img_conv.shape()[2].min(3);
         for yi in 0..ly {
             for xi in 0..lx {
-                for c in 0..3 {
+                for c in 0..nchan {
                     img_stack[[0, yi, xi, c]] = img_conv[IxDyn(&[yi, xi, c])];
                 }
             }
@@ -621,7 +671,7 @@ impl CellposeModel {
             params.batch_size,
             params.augment,
             params.tile_overlap,
-            params.bsize,
+            effective_bsize(params, self.model_family),
             rsz,
             params.progress.as_ref(),
             timing.as_deref_mut().map(|t| &mut t.run_net),
@@ -784,9 +834,10 @@ impl CellposeModel {
                 img_conv = transforms::normalize_img(&img_conv, &norm_params)?;
             }
             let mut single = ndarray::Array3::<f32>::zeros((ly, lx, 3));
+            let nchan = img_conv.shape()[2].min(3);
             for yi in 0..ly {
                 for xi in 0..lx {
-                    for c in 0..3 {
+                    for c in 0..nchan {
                         single[[yi, xi, c]] = img_conv[IxDyn(&[yi, xi, c])];
                     }
                 }
@@ -807,7 +858,7 @@ impl CellposeModel {
         }
 
         let (ly_s, lx_s) = (preprocessed[0].shape()[0], preprocessed[0].shape()[1]);
-        let bsize = params.bsize;
+        let bsize = effective_bsize(params, self.model_family);
         let candle_net = self.net.as_candle()?;
         let nout = candle_net.config.nout;
         let device = candle_net.device();
@@ -1037,8 +1088,9 @@ impl CellposeModel {
         let rescale = image_scaling(params.diameter);
 
         let mut img_stack = Array4::<f32>::zeros((lz, ly, lx, 3));
+        let nchan = img_conv.shape()[3].min(3);
         for z in 0..lz {
-            for c in 0..3 {
+            for c in 0..nchan {
                 let mut plane = Array2::<f32>::zeros((ly, lx));
                 for yi in 0..ly {
                     for xi in 0..lx {
@@ -1060,7 +1112,7 @@ impl CellposeModel {
             params.batch_size,
             params.augment,
             params.tile_overlap,
-            params.bsize,
+            effective_bsize(params, self.model_family),
             rsz,
             params.progress.as_ref(),
         )?;
@@ -1179,10 +1231,11 @@ impl CellposeModel {
         };
 
         let mut img_stack = Array4::<f32>::zeros((lz, ly, lx, 3));
+        let nchan = img_conv.shape()[3].min(3);
         for z in 0..lz {
             for yi in 0..ly {
                 for xi in 0..lx {
-                    for c in 0..3 {
+                    for c in 0..nchan {
                         img_stack[[z, yi, xi, c]] = img_conv[IxDyn(&[z, yi, xi, c])];
                     }
                 }
@@ -1202,7 +1255,7 @@ impl CellposeModel {
             params.batch_size,
             params.augment,
             params.tile_overlap,
-            params.bsize,
+            effective_bsize(params, self.model_family),
             params.progress.as_ref(),
         )?;
 
@@ -1338,6 +1391,14 @@ impl Default for EvalParams {
             stitch_threshold: 0.0,
             progress: None,
         }
+    }
+}
+
+fn effective_bsize(params: &EvalParams, model_family: ModelFamily) -> usize {
+    if params.bsize == EvalParams::default().bsize {
+        model_family.default_bsize()
+    } else {
+        params.bsize
     }
 }
 
@@ -1668,11 +1729,12 @@ fn resize_array3_axis0(arr: &Array3<f32>, new_axis0: usize) -> Array3<f32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        as_python_eval_batch, auto_niter, eval_batch_has_uniform_yx,
+        as_python_eval_batch, auto_niter, effective_bsize, eval_batch_has_uniform_yx,
         eval_batch_should_recurse_for_python_list_branch, eval_mode, eval_normalize_params,
         finish_stitch_masks, gaussian_smooth_axis4, image_scaling, output_channels,
         pad_channel_last_image_for_tiling, reflect_index, stitch_plane_min_size, CellposeModel,
-        CellposeModelOptions, EvalMode, EvalOutput, EvalParams, InferenceBackend, PythonEvalFlow,
+        CellposeModelOptions, EvalMode, EvalOutput, EvalParams, InferenceBackend, ModelFamily,
+        PythonEvalFlow, DEFAULT_MODEL_NAME, MODEL_NAMES,
     };
     use ndarray::{Array3, Array4, ArrayD, IxDyn};
 
@@ -1774,7 +1836,7 @@ mod tests {
         assert!(!options.gpu);
         assert_eq!(
             options.pretrained_model.as_deref(),
-            Some(std::path::Path::new("cpsam"))
+            Some(std::path::Path::new(DEFAULT_MODEL_NAME))
         );
         assert!(options.model_type.is_none());
         assert!(options.diam_mean.is_none());
@@ -1783,6 +1845,29 @@ mod tests {
         assert!(options.use_bfloat16);
         assert_eq!(options.backend, InferenceBackend::Auto);
         assert!(options.config.is_none());
+    }
+
+    #[test]
+    fn model_names_match_upstream_builtin_order() {
+        assert_eq!(MODEL_NAMES, &["cpsam_v2", "cpdino", "cpdino-vitb", "cpsam"]);
+    }
+
+    #[test]
+    fn effective_bsize_keeps_cpsam_default_and_uses_dino_default() {
+        let params = EvalParams::default();
+        assert_eq!(effective_bsize(&params, ModelFamily::Cpsam), 256);
+        assert_eq!(effective_bsize(&params, ModelFamily::CpdinoVitl), 384);
+        assert_eq!(effective_bsize(&params, ModelFamily::CpdinoVitb), 384);
+    }
+
+    #[test]
+    fn effective_bsize_respects_explicit_override() {
+        let params = EvalParams {
+            bsize: 512,
+            ..Default::default()
+        };
+        assert_eq!(effective_bsize(&params, ModelFamily::Cpsam), 512);
+        assert_eq!(effective_bsize(&params, ModelFamily::CpdinoVitl), 512);
     }
 
     #[test]

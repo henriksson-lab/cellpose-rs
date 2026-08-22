@@ -76,9 +76,10 @@ cargo build --release --features metal
 
 ### Model weights
 
-The default CP-SAM model is cached at `~/.cellpose/models/cpsam`, matching
-Python's `cpsam` model name. The cache directory can be overridden with
-`CELLPOSE_LOCAL_MODELS_PATH`.
+The default model is cached at `~/.cellpose/models/cpsam_v2`, matching
+Python's current `cpsam_v2` default. The legacy `cpsam` model is still
+available at `~/.cellpose/models/cpsam`. The cache directory can be overridden
+with `CELLPOSE_LOCAL_MODELS_PATH`.
 
 To prepare the default model cache:
 
@@ -103,7 +104,7 @@ use cellpose::core::Device;
 use cellpose::io;
 
 // Load the pretrained model
-let model_path = Path::new("/home/user/.cellpose/models/cpsam");
+let model_path = Path::new("/home/user/.cellpose/models/cpsam_v2");
 let model = CellposeModel::new(model_path, Device::Cpu, None).unwrap();
 
 // Read an image
@@ -317,81 +318,95 @@ orig-cellpose/       # Original Python cellpose (reference)
 
 ## Benchmarks
 
-Current inference benchmark for `demodata/demo_images/img00.png`, CP-SAM,
-single image, `--diameter 30`, Quadro RTX 5000:
+Use the matrix benchmark when comparing this port against upstream Python
+Cellpose. It runs the same image set through Rust and `orig-cellpose`, records
+wall-clock inference time, peak RSS, and cell-count parity, and emits a Markdown
+table for README/report updates.
 
-| Implementation | Cells | Inference | Peak RSS |
-| --- | ---: | ---: | ---: |
-| Python Cellpose / PyTorch CUDA | 222 | 1.45s warm | 2,057,472 KB |
-| Rust / patched Candle CUDA | 222 | 2.58s timed / 2.63s warm throughput | 1,471,540 KB |
+By default the matrix uses `demodata/demo_images/img08.png`, `--diameter 30`,
+one warmup pass, three measured runs, and the current built-in models:
+`cpsam_v2`, `cpdino`, `cpdino-vitb`, and `cpsam`. `img08.png` is a small real
+demo image that keeps full local matrices practical; set
+`BENCH_IMAGE=demodata/demo_images/img00.png` or `BENCH_IMAGE_LIST=...` for
+larger realism runs. Missing cached model weights are reported as skipped
+instead of being downloaded; pass `--allow-downloads` to
+`tools/benchmark_matrix.py` if downloads are intended.
 
-On `img00.png`-`img04.png`, Rust/Candle CUDA preserves the Python cell counts
-exactly and currently measures `9.36s` throughput-only vs `5.09s` for
-Python/PyTorch CUDA (`1.84x`). The remaining broad-batch gap is mainly SAM
-encoder tile throughput, with flow-error QC diffusion the largest remaining
-postprocessing cost.
+CPU-vs-CPU:
+
+```bash
+make bench-inference-matrix BENCH_MATRIX_DEVICES=cpu
+```
+
+GPU-vs-GPU:
+
+```bash
+make bench-inference-matrix BENCH_MATRIX_DEVICES=cuda
+```
+
+Full CPU/GPU model matrix:
+
+```bash
+make bench-inference-matrix
+```
+
+Check that every configured model/device row has real Rust/Python timing, RSS,
+and parity values:
+
+```bash
+make check-inference-matrix
+```
+
+The generated table is written to
+`benchmark-results/matrix/README-benchmark.md`; raw per-run JSON files and the
+combined `matrix-summary.json` are written beside it. The matrix runner updates
+the Markdown and JSON summaries after each Rust/Python row pair, so partial
+results survive long or timed-out combinations. The Makefile target resumes
+from existing `ok` rows and reruns only missing, failed, skipped, or timed-out
+rows. To include mask artifact paths for deeper overlap parity checks, call the
+script directly:
+
+```bash
+python3 tools/benchmark_matrix.py \
+  --image-list demodata/demo5_images.txt \
+  --models cpsam_v2,cpdino,cpdino-vitb,cpsam \
+  --devices cpu,cuda \
+  --mask-artifacts
+```
+
+The matrix selects the Rust backend by model/device:
+
+| Model family | Rust CPU | Rust GPU | Python |
+| --- | --- | --- | --- |
+| `cpsam`, `cpsam_v2` | Candle CPU | Candle CUDA | PyTorch CPU/CUDA |
+| `cpdino`, `cpdino-vitb` | Burn ndarray | Burn CUDA | PyTorch CPU/CUDA |
 
 Inference time includes tiling, normalization, network forward pass, flow
-dynamics, and mask computation. CUDA builds must load the same CUDA runtime
-libraries they were built against; on the validation machine this required
-`LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64:$LD_LIBRARY_PATH`. If CUDA is
-requested directly through the Rust API and cannot initialize, model creation
-now returns the CUDA initialization error instead of silently falling back to
-CPU.
+dynamics, and mask computation. RSS is the process peak resident set size from
+the benchmark process. CUDA builds must load the same CUDA runtime libraries
+they were built against; on the validation machine this required
+`LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64:$LD_LIBRARY_PATH`.
 
-This repository carries a local `[patch.crates-io]` copy of
-`candle-transformers 0.8.4` with Candle SAM's absolute positional embedding add
-changed from same-shape `+` to `broadcast_add`, enabling batched encoder
-execution for CP-SAM tiles.
+This repository carries local Candle fixes through the `mahogny/candle`
+dependency. If CUDA is requested directly through the Rust API and cannot
+initialize, model creation returns the CUDA initialization error instead of
+silently falling back to CPU.
 
-On the validated Quadro RTX 5000 (`sm75`), Rust uses F32 execution even when
-Python-compatible bfloat16 mode is requested because BF16 is not supported on
-that GPU generation.
-
-For benchmark throughput runs without internal profiling synchronization:
+For single-pair benchmark runs:
 
 ```bash
-make bench-inference-rust BENCH_RUST_EXTRA_ARGS=--no-timing
+make bench-inference-rust BENCH_MODEL=cpsam BENCH_DEVICE=cuda BENCH_RUST_FEATURES=cuda
+make bench-inference-python BENCH_MODEL=cpsam BENCH_DEVICE=cuda
 ```
 
-For the current five-image Cellpose parity set:
-
-```bash
-make bench-inference-rust BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1
-make bench-inference-python BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1
-```
-
-To compare saved Rust and Python benchmark JSON files against the current
-speed/RSS/parity gates:
+To compare saved Rust and Python benchmark JSON files against speed/RSS/parity
+gates:
 
 ```bash
 make compare-inference-benchmarks
 ```
 
-For mask-overlap parity, export masks from each implementation and compare with
-explicit IoU gates:
-
-```bash
-make bench-inference-demo5-mask-parity
-```
-
-The target above expands to:
-
-```bash
-make bench-inference-rust BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1 \
-  BENCH_MASK_OUT_DIR=benchmark-results/masks/rust-demo5 \
-  BENCH_RUST_JSON=benchmark-results/rust-candle-demo5-mask-parity.json
-make bench-inference-python BENCH_IMAGE_LIST=demodata/demo5_images.txt BENCH_RUNS=1 \
-  BENCH_MASK_OUT_DIR=benchmark-results/masks/python-demo5 \
-  BENCH_PYTHON_JSON=benchmark-results/python-pytorch-demo5-mask-parity.json
-make compare-inference-benchmarks \
-  BENCH_RUST_JSON=benchmark-results/rust-candle-demo5-mask-parity.json \
-  BENCH_PYTHON_JSON=benchmark-results/python-pytorch-demo5-mask-parity.json \
-  BENCH_MIN_FOREGROUND_IOU=1.0 BENCH_MIN_MEAN_BEST_IOU=1.0
-```
-
-For local CUDA validation, including actual CUDA model placement, the `sm75`
-F32 dtype policy, and the `img00.png` 222-cell baseline:
+For local CUDA validation, including actual CUDA model placement:
 
 ```bash
 make test-cuda-inference

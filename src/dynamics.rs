@@ -629,10 +629,8 @@ fn write_flow_tiff(file: &Path, flow: &Array3<f32>) -> Result<()> {
     Ok(())
 }
 
-/// Compute masks and apply the Python wrapper's final small-mask cleanup.
-///
-/// Python v4.0.1+ keeps `resize` as a deprecated argument and does not resize
-/// the result here; this Rust wrapper mirrors that behavior.
+/// Compute masks, optionally resize them back to the requested image shape, and
+/// apply the Python wrapper's final small-mask cleanup.
 pub fn resize_and_compute_masks(
     d_p: &Array3<f32>,
     cellprob: &Array2<f32>,
@@ -645,7 +643,7 @@ pub fn resize_and_compute_masks(
     resize: Option<(usize, usize)>,
     device: Option<&candle_core::Device>,
 ) -> Result<Array2<i32>> {
-    let _ = (do_3d, resize, device);
+    let _ = (do_3d, device);
     let mask = compute_masks(
         d_p,
         cellprob,
@@ -655,6 +653,11 @@ pub fn resize_and_compute_masks(
         -1,
         max_size_fraction,
     )?;
+    let mask = if let Some((height, width)) = resize {
+        resize_mask_nearest_2d(&mask, height, width)
+    } else {
+        mask
+    };
     Ok(crate::utils::fill_holes_and_remove_small_masks(
         &mask, min_size,
     ))
@@ -673,7 +676,7 @@ pub fn resize_and_compute_masks_3d(
     resize: Option<(usize, usize, usize)>,
     device: Option<&candle_core::Device>,
 ) -> Result<Array3<i32>> {
-    let _ = (flow_threshold, resize, device);
+    let _ = (flow_threshold, device);
     let result = compute_masks_3d(
         d_p,
         cellprob,
@@ -682,10 +685,59 @@ pub fn resize_and_compute_masks_3d(
         -1,
         max_size_fraction,
     )?;
+    let masks = if let Some((depth, height, width)) = resize {
+        resize_mask_nearest_3d(&result.masks, depth, height, width)
+    } else {
+        result.masks
+    };
     Ok(crate::utils::fill_holes_and_remove_small_masks_3d(
-        &result.masks,
-        min_size,
+        &masks, min_size,
     ))
+}
+
+fn resize_mask_nearest_2d(mask: &Array2<i32>, out_h: usize, out_w: usize) -> Array2<i32> {
+    let (h, w) = mask.dim();
+    if h == out_h && w == out_w {
+        return mask.clone();
+    }
+    let scale_y = h as f64 / out_h as f64;
+    let scale_x = w as f64 / out_w as f64;
+    Array2::from_shape_fn((out_h, out_w), |(y, x)| {
+        let src_y = ((y as f64 + 0.5) * scale_y - 0.5)
+            .round()
+            .clamp(0.0, (h - 1) as f64) as usize;
+        let src_x = ((x as f64 + 0.5) * scale_x - 0.5)
+            .round()
+            .clamp(0.0, (w - 1) as f64) as usize;
+        mask[[src_y, src_x]]
+    })
+}
+
+fn resize_mask_nearest_3d(
+    mask: &Array3<i32>,
+    out_z: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Array3<i32> {
+    let (z, h, w) = mask.dim();
+    if z == out_z && h == out_h && w == out_w {
+        return mask.clone();
+    }
+    let scale_z = z as f64 / out_z as f64;
+    let scale_y = h as f64 / out_h as f64;
+    let scale_x = w as f64 / out_w as f64;
+    Array3::from_shape_fn((out_z, out_h, out_w), |(zz, y, x)| {
+        let src_z = ((zz as f64 + 0.5) * scale_z - 0.5)
+            .round()
+            .clamp(0.0, (z - 1) as f64) as usize;
+        let src_y = ((y as f64 + 0.5) * scale_y - 0.5)
+            .round()
+            .clamp(0.0, (h - 1) as f64) as usize;
+        let src_x = ((x as f64 + 0.5) * scale_x - 0.5)
+            .round()
+            .clamp(0.0, (w - 1) as f64) as usize;
+        mask[[src_z, src_y, src_x]]
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2500,8 +2552,16 @@ pub fn steps_interp(d_p: &Array3<f32>, inds: &[(usize, usize)], niter: usize) ->
             let mut y = *start_y;
             let mut x = *start_x;
             for _t in 0..niter {
-                let sample_y = if h > 1 { y * h_f / (h_f - 1.0) - 0.5 } else { 0.0 };
-                let sample_x = if w > 1 { x * w_f / (w_f - 1.0) - 0.5 } else { 0.0 };
+                let sample_y = if h > 1 {
+                    y * h_f / (h_f - 1.0) - 0.5
+                } else {
+                    0.0
+                };
+                let sample_x = if w > 1 {
+                    x * w_f / (w_f - 1.0) - 0.5
+                } else {
+                    0.0
+                };
 
                 let y0_f = sample_y.floor();
                 let x0_f = sample_x.floor();
@@ -3869,6 +3929,55 @@ mod tests {
     }
 
     #[test]
+    fn test_resize_and_compute_masks_resizes_empty_result_to_requested_shape() {
+        let dp = Array3::<f32>::zeros((2, 4, 5));
+        let cellprob = Array2::<f32>::from_elem((4, 5), -1.0);
+        let mask = resize_and_compute_masks(
+            &dp,
+            &cellprob,
+            10,
+            0.0,
+            0.0,
+            false,
+            0,
+            0.4,
+            Some((8, 3)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(mask.shape(), &[8, 3]);
+        assert_eq!(mask_max(&mask), 0);
+    }
+
+    #[test]
+    fn test_resize_mask_nearest_2d_preserves_labels_without_interpolation() {
+        #[rustfmt::skip]
+        let mask = Array2::from_shape_vec((2, 2), vec![
+            1, 2,
+            3, 4,
+        ]).unwrap();
+        #[rustfmt::skip]
+        let expected = Array2::from_shape_vec((4, 4), vec![
+            1, 1, 2, 2,
+            1, 1, 2, 2,
+            3, 3, 4, 4,
+            3, 3, 4, 4,
+        ]).unwrap();
+        assert_eq!(resize_mask_nearest_2d(&mask, 4, 4), expected);
+    }
+
+    #[test]
+    fn test_resize_mask_nearest_3d_resizes_all_spatial_axes() {
+        let mut mask = Array3::<i32>::zeros((2, 2, 2));
+        mask[[0, 0, 0]] = 1;
+        mask[[1, 1, 1]] = 2;
+        let resized = resize_mask_nearest_3d(&mask, 4, 4, 4);
+        assert_eq!(resized.shape(), &[4, 4, 4]);
+        assert_eq!(resized[[0, 0, 0]], 1);
+        assert_eq!(resized[[3, 3, 3]], 2);
+    }
+
+    #[test]
     fn test_compute_masks_applies_python_min_size_cleanup() {
         let mut seed_mask = Array2::<i32>::zeros((5, 5));
         for y in 1..4 {
@@ -3958,6 +4067,21 @@ mod tests {
         let mag = (dy * dy + dx * dx).sqrt();
         // Center flow magnitude should be relatively small
         assert!(mag < 0.5, "center flow magnitude = {} should be small", mag);
+    }
+
+    #[test]
+    fn test_masks_to_flows_3d_returns_leading_axis_flow_stack() {
+        let mut masks = Array3::<i32>::zeros((3, 4, 5));
+        masks[[1, 1, 1]] = 1;
+        masks[[1, 1, 2]] = 1;
+        masks[[1, 2, 1]] = 1;
+
+        let flows = masks_to_flows_gpu_3d(&masks, None, Some(2)).unwrap();
+
+        assert_eq!(flows.shape(), &[3, 3, 4, 5]);
+        assert_eq!(flows[[0, 0, 0, 0]], 0.0);
+        assert_eq!(flows[[1, 0, 0, 0]], 0.0);
+        assert_eq!(flows[[2, 0, 0, 0]], 0.0);
     }
 
     #[test]

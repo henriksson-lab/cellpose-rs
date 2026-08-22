@@ -36,7 +36,8 @@ pub fn dx_to_circ(d_p: &Array3<f32>) -> Array3<u8> {
                 .sqrt();
         }
     }
-    let mag = transforms::normalize99(&mag, 1.0, 99.0).mapv(|v| (255.0 * v.clamp(0.0, 1.0)) / 2.0);
+    let mag = transforms::normalize99_downsample(&mag, 1.0, 99.0, true)
+        .mapv(|v| (255.0 * v.clamp(0.0, 1.0)) / 2.0);
     let mut rgb = Array3::<u8>::zeros((ly, lx, 3));
     for y in 0..ly {
         for x in 0..lx {
@@ -699,6 +700,16 @@ mod tests {
 
         assert!(rgb_three[[0, 0, 1]] > rgb_two[[0, 0, 1]]);
         assert!(rgb_three[[0, 0, 2]] > rgb_two[[0, 0, 2]]);
+    }
+
+    #[test]
+    fn test_dx_to_circ_uses_downsample_enabled_normalization_path() {
+        let data =
+            ArrayD::from_shape_vec(IxDyn(&[2, 3]), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+        assert_eq!(
+            transforms::normalize99_downsample(&data, 1.0, 99.0, true),
+            transforms::normalize99(&data, 1.0, 99.0)
+        );
     }
 
     #[test]

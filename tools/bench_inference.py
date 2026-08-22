@@ -24,7 +24,7 @@ def parse_args() -> argparse.Namespace:
     group.add_argument("--image-path", "--image_path", type=Path)
     group.add_argument("--image-list", "--image_list", type=Path)
     group.add_argument("--dir", type=Path)
-    parser.add_argument("--pretrained-model", "--pretrained_model", default="cpsam")
+    parser.add_argument("--pretrained-model", "--pretrained_model", default="cpsam_v2")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--diameter", type=float, default=None)
     parser.add_argument("--batch-size", "--batch_size", type=int, default=8)

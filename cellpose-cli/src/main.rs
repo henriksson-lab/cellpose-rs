@@ -77,11 +77,11 @@ struct Cli {
     all_channels: bool,
 
     // ── Model ────────────────────────────────────────────────────────
-    /// Path to pretrained model file (default: cpsam)
+    /// Path to model for segmentation or training, or builtin: cpsam_v2, cpdino, cpdino-vitb, or cpsam
     #[arg(
         long = "pretrained_model",
         alias = "pretrained-model",
-        default_value = "cpsam"
+        default_value = cellpose::models::DEFAULT_MODEL_NAME
     )]
     pretrained_model: Option<String>,
 
@@ -105,7 +105,7 @@ struct Cli {
     #[arg(long = "transformer")]
     transformer: bool,
 
-    /// Download the pretrained CP-SAM model
+    /// Download the default pretrained model
     #[arg(long = "download_model", alias = "download-model")]
     download_model: bool,
 
@@ -809,7 +809,7 @@ fn join_pathlib_parts(parts: &[String]) -> String {
 
 fn resolve_pretrained_model_name(pretrained_model: &str) -> &str {
     if matches!(pretrained_model, "None" | "False" | "0") {
-        "cpsam"
+        cellpose::models::DEFAULT_MODEL_NAME
     } else {
         pretrained_model
     }
@@ -893,7 +893,7 @@ fn main() {
 
     // ── Model download ───────────────────────────────────────────────
     if cli.download_model {
-        match cellpose::models::cache_cpsam_model_path() {
+        match cellpose::models::cache_default_model_path() {
             Ok(path) => {
                 eprintln!("Model ready at: {}", path.display());
                 if cli.dir.is_none() && cli.image_path.is_none() {
@@ -935,7 +935,7 @@ fn main() {
         .pretrained_model
         .as_deref()
         .map(resolve_pretrained_model_name)
-        .unwrap_or("cpsam");
+        .unwrap_or(cellpose::models::DEFAULT_MODEL_NAME);
     let model_path = {
         let p = pretrained_model;
         let candidate = PathBuf::from(p);
@@ -943,27 +943,25 @@ fn main() {
             candidate
         } else {
             let user_models = cellpose::models::get_user_models().unwrap_or_default();
-            let is_known_model = cellpose::models::MODEL_NAMES.contains(&p)
-                || user_models.iter().any(|name| name == p);
-            if is_known_model {
-                let known_path = cellpose::network::default_model_dir().join(p);
-                if p == "cpsam" && !known_path.exists() {
-                    cellpose::models::model_path("cpsam", 0).unwrap_or_else(|e| {
-                        eprintln!("Error downloading default model: {}", e);
-                        std::process::exit(1);
-                    })
-                } else {
-                    known_path
-                }
+            if cellpose::models::MODEL_NAMES.contains(&p)
+                || cellpose::network::ModelFamily::from_model_name(p).is_some()
+            {
+                cellpose::models::model_path(p, 0).unwrap_or_else(|e| {
+                    eprintln!("Error downloading model: {}", e);
+                    std::process::exit(1);
+                })
+            } else if user_models.iter().any(|name| name == p) {
+                cellpose::network::default_model_dir().join(p)
             } else {
                 eprintln!(
                     "Warning: pretrained model {} not found, using default model",
                     p
                 );
-                cellpose::models::model_path("cpsam", 0).unwrap_or_else(|e| {
-                    eprintln!("Error downloading default model: {}", e);
-                    std::process::exit(1);
-                })
+                cellpose::models::model_path(cellpose::models::DEFAULT_MODEL_NAME, 0)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Error downloading default model: {}", e);
+                        std::process::exit(1);
+                    })
             }
         }
     };
@@ -1681,7 +1679,10 @@ mod tests {
         assert_eq!(cli.batch_size, 8);
         assert_eq!(cli.bsize, 256);
         assert_eq!(cli.tile_overlap, 0.1);
-        assert_eq!(cli.pretrained_model.as_deref(), Some("cpsam"));
+        assert_eq!(
+            cli.pretrained_model.as_deref(),
+            Some(cellpose::models::DEFAULT_MODEL_NAME)
+        );
         assert_eq!(cli.backend, Backend::Auto);
         assert_eq!(cli.flow_threshold, 0.4);
         assert_eq!(cli.cellprob_threshold, 0.0);
@@ -1885,10 +1886,19 @@ mod tests {
     }
 
     #[test]
-    fn pretrained_model_sentinels_fall_back_to_cpsam() {
-        assert_eq!(resolve_pretrained_model_name("None"), "cpsam");
-        assert_eq!(resolve_pretrained_model_name("False"), "cpsam");
-        assert_eq!(resolve_pretrained_model_name("0"), "cpsam");
+    fn pretrained_model_sentinels_fall_back_to_default_model() {
+        assert_eq!(
+            resolve_pretrained_model_name("None"),
+            cellpose::models::DEFAULT_MODEL_NAME
+        );
+        assert_eq!(
+            resolve_pretrained_model_name("False"),
+            cellpose::models::DEFAULT_MODEL_NAME
+        );
+        assert_eq!(
+            resolve_pretrained_model_name("0"),
+            cellpose::models::DEFAULT_MODEL_NAME
+        );
         assert_eq!(
             resolve_pretrained_model_name("custom_model"),
             "custom_model"

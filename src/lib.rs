@@ -18,29 +18,32 @@ pub mod train;
 pub use core::{InferenceBatchOutput, InferenceNetwork, ProgressFn};
 pub use error::{CellposeError, Result};
 pub use models::{
-    as_python_eval_batch, cache_cpsam_model_path, get_user_models, model_list_path, model_path,
-    CellposeModel, CellposeModelOptions, EvalOutput, EvalParams, InferenceBackend, PythonEvalBatch,
-    PythonEvalFlow, PythonEvalFlows,
+    as_python_eval_batch, cache_cpsam_model_path, cache_model_path, get_user_models,
+    model_list_path, model_path, CellposeModel, CellposeModelOptions, EvalOutput, EvalParams,
+    InferenceBackend, PythonEvalBatch, PythonEvalFlow, PythonEvalFlows,
 };
-pub use network::{Backbone, CPnetBioImageIO, CpnetBioImageIo, Transformer, TransformerConfig};
+pub use network::{
+    Backbone, CPnetBioImageIO, CpnetBioImageIo, ModelFamily, Transformer, TransformerConfig,
+};
 pub use train::{
     load_train_data, train_seg, train_seg_from_files, TrainConfig, TrainFileSet, TrainSegResult,
 };
 pub use transforms::{
     average_tiles, convert_image, gaussian_kernel, get_pad_yx, make_tiles, move_axis, move_min_dim,
     normalize99, normalize99_downsample, normalize99_tile, normalize_img, pad_image_nd,
-    random_rotate_and_resize, resize_image, resize_safe, smooth_sharpen_img, taper_mask,
-    unaugment_tiles, update_axis, NormalizeParams, PadImageNd, RandomRotateAndResizeParams, Tiles,
+    random_rotate_and_resize, resize_image, resize_image_3d, resize_safe, smooth_sharpen_img,
+    taper_mask, unaugment_tiles, update_axis, NormalizeParams, PadImageNd,
+    RandomRotateAndResizeParams, Tiles,
 };
 
 #[cfg(test)]
 mod tests {
     use super::{
-        as_python_eval_batch, average_tiles, cache_cpsam_model_path, convert_image,
-        gaussian_kernel, get_pad_yx, get_user_models, make_tiles, model_list_path, model_path,
-        move_axis, move_min_dim, normalize99, normalize99_downsample, normalize99_tile,
-        normalize_img, pad_image_nd, random_rotate_and_resize, resize_image, resize_safe,
-        smooth_sharpen_img, taper_mask, unaugment_tiles, update_axis, CellposeModel,
+        as_python_eval_batch, average_tiles, cache_cpsam_model_path, cache_model_path,
+        convert_image, gaussian_kernel, get_pad_yx, get_user_models, make_tiles, model_list_path,
+        model_path, move_axis, move_min_dim, normalize99, normalize99_downsample, normalize99_tile,
+        normalize_img, pad_image_nd, random_rotate_and_resize, resize_image, resize_image_3d,
+        resize_safe, smooth_sharpen_img, taper_mask, unaugment_tiles, update_axis, CellposeModel,
         CellposeModelOptions, EvalParams, InferenceBackend, InferenceNetwork, NormalizeParams,
         PadImageNd, RandomRotateAndResizeParams, Result, Tiles,
     };
@@ -70,6 +73,7 @@ mod tests {
     fn public_api_exports_python_named_model_helpers() {
         let _: fn(&str, usize) -> Result<PathBuf> = model_path;
         let _: fn() -> Result<PathBuf> = cache_cpsam_model_path;
+        let _: fn(&str) -> Result<PathBuf> = cache_model_path;
         let _: fn() -> PathBuf = model_list_path;
         let _: fn() -> Result<Vec<String>> = get_user_models;
         let _ = as_python_eval_batch;
@@ -93,6 +97,7 @@ mod tests {
         let _: fn(&ArrayD<f32>, &NormalizeParams) -> Result<ArrayD<f32>> = normalize_img;
         let _: fn(&ArrayD<f32>, Option<usize>, Option<usize>, bool) -> Result<ArrayD<f32>> =
             convert_image;
+        let _: fn(&ArrayD<f32>, [usize; 3], bool) -> Result<ArrayD<f32>> = resize_image_3d;
         let _: fn(&ArrayD<f32>, isize, bool) -> Result<ArrayD<f32>> = move_axis;
         let _: fn(&ArrayD<f32>, bool) -> Result<ArrayD<f32>> = move_min_dim;
         let _: fn(isize, &[usize], usize) -> Option<usize> = update_axis;

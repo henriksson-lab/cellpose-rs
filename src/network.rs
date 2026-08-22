@@ -1,7 +1,9 @@
-//! ViT-SAM Transformer architecture for Cellpose.
+//! CP4 transformer-family network architecture for Cellpose.
 //!
-//! Port of cellpose/vit_sam.py — wraps SAM's image encoder from candle-transformers
-//! with a custom readout head for flow + cell probability prediction.
+//! The current executable path is CPSAM, which wraps SAM's image encoder from
+//! candle-transformers with a custom readout head for flow + cell probability
+//! prediction. The module also carries the model-family boundary needed for
+//! upstream CPDINO checkpoints.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -46,6 +48,216 @@ impl Backbone {
             Backbone::VitH => 16,
         }
     }
+}
+
+/// CP4 model family inferred from model names or checkpoint tensors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelFamily {
+    Cpsam,
+    CpsamV2,
+    CpdinoVitl,
+    CpdinoVitb,
+}
+
+impl ModelFamily {
+    pub fn from_model_name(name: &str) -> Option<Self> {
+        match name {
+            "cpsam" => Some(Self::Cpsam),
+            "cpsam_v2" => Some(Self::CpsamV2),
+            "cpdino" | "cpdino_vitl" | "cpdino-vitl" => Some(Self::CpdinoVitl),
+            "cpdino_vitb" | "cpdino-vitb" => Some(Self::CpdinoVitb),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_model_name(self) -> &'static str {
+        match self {
+            Self::Cpsam => "cpsam",
+            Self::CpsamV2 => "cpsam_v2",
+            Self::CpdinoVitl => "cpdino",
+            Self::CpdinoVitb => "cpdino-vitb",
+        }
+    }
+
+    pub fn default_bsize(self) -> usize {
+        match self {
+            Self::Cpsam | Self::CpsamV2 => 256,
+            Self::CpdinoVitl | Self::CpdinoVitb => 384,
+        }
+    }
+
+    pub fn embed_dim(self) -> usize {
+        match self {
+            Self::Cpsam | Self::CpsamV2 | Self::CpdinoVitl => 1024,
+            Self::CpdinoVitb => 768,
+        }
+    }
+
+    pub fn dino_depth(self) -> Result<usize> {
+        match self {
+            Self::CpdinoVitl => Ok(24),
+            Self::CpdinoVitb => Ok(12),
+            _ => candle_core::bail!("DINO depth requires a DINO model family"),
+        }
+    }
+
+    pub fn dino_num_heads(self) -> Result<usize> {
+        match self {
+            Self::CpdinoVitl => Ok(16),
+            Self::CpdinoVitb => Ok(12),
+            _ => candle_core::bail!("DINO attention heads require a DINO model family"),
+        }
+    }
+
+    pub fn is_dino(self) -> bool {
+        matches!(self, Self::CpdinoVitl | Self::CpdinoVitb)
+    }
+
+    pub fn from_checkpoint_index(index: &CpSamCheckpointIndex) -> Result<Self> {
+        match index.tensor("encoder.cls_token") {
+            None => Ok(Self::Cpsam),
+            Some(_) => {
+                let patch = index
+                    .tensor("encoder.patch_embed.proj.weight")
+                    .ok_or_else(|| {
+                        candle_core::Error::msg(
+                            "DINO checkpoint is missing encoder.patch_embed.proj.weight",
+                        )
+                    })?;
+                match patch.shape.first().copied() {
+                    Some(1024) => Ok(Self::CpdinoVitl),
+                    Some(768) => Ok(Self::CpdinoVitb),
+                    Some(dim) => candle_core::bail!("unknown DINO feature dimension {dim}"),
+                    None => candle_core::bail!(
+                        "DINO checkpoint has invalid encoder.patch_embed.proj.weight shape"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Backend-neutral description of the foundational CPDINO tensors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CpDinoWeightManifest {
+    pub family: ModelFamily,
+    pub required_core: Vec<String>,
+    pub required_blocks: Vec<String>,
+}
+
+impl CpDinoWeightManifest {
+    pub fn from_family(family: ModelFamily) -> Result<Self> {
+        if !family.is_dino() {
+            candle_core::bail!("CPDINO manifest requires a DINO model family");
+        }
+        Ok(Self {
+            family,
+            required_core: cp_dino_core_weight_names(),
+            required_blocks: cp_dino_block_weight_names(family)?,
+        })
+    }
+
+    pub fn missing_from_index(&self, index: &CpSamCheckpointIndex) -> Vec<String> {
+        self.required_core
+            .iter()
+            .filter(|name| !index.tensors.contains_key(*name))
+            .cloned()
+            .collect()
+    }
+
+    pub fn required_all(&self) -> Vec<String> {
+        self.required_core
+            .iter()
+            .chain(self.required_blocks.iter())
+            .cloned()
+            .collect()
+    }
+
+    pub fn missing_required_from_index(&self, index: &CpSamCheckpointIndex) -> Vec<String> {
+        self.required_all()
+            .into_iter()
+            .filter(|name| !index.tensors.contains_key(name))
+            .collect()
+    }
+
+    pub fn validate_index(&self, index: &CpSamCheckpointIndex) -> Result<()> {
+        let inferred = ModelFamily::from_checkpoint_index(index)?;
+        if inferred != self.family {
+            candle_core::bail!(
+                "CPDINO checkpoint family mismatch: expected {:?}, got {:?}",
+                self.family,
+                inferred
+            );
+        }
+        let missing = self.missing_from_index(index);
+        if !missing.is_empty() {
+            candle_core::bail!(
+                "CPDINO checkpoint is missing {} required core tensor(s): {}",
+                missing.len(),
+                missing.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_required_index(&self, index: &CpSamCheckpointIndex) -> Result<()> {
+        self.validate_index(index)?;
+        let missing = self.missing_required_from_index(index);
+        if !missing.is_empty() {
+            candle_core::bail!(
+                "CPDINO checkpoint is missing {} required full-execution tensor(s): {}",
+                missing.len(),
+                missing.join(", ")
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn cp_dino_core_weight_names() -> Vec<String> {
+    [
+        "encoder.cls_token",
+        "encoder.storage_tokens",
+        "encoder.patch_embed.proj.weight",
+        "encoder.patch_embed.proj.bias",
+        "encoder.norm.weight",
+        "encoder.norm.bias",
+        "out.weight",
+        "out.bias",
+        "W2",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+pub fn cp_dino_block_weight_names(family: ModelFamily) -> Result<Vec<String>> {
+    let depth = family.dino_depth()?;
+    let mut names = Vec::with_capacity(depth * 14);
+    for i in 0..depth {
+        let block = format!("encoder.blocks.{i}");
+        names.extend([
+            format!("{block}.norm1.weight"),
+            format!("{block}.norm1.bias"),
+            format!("{block}.attn.qkv.weight"),
+            format!("{block}.attn.qkv.bias"),
+            format!("{block}.attn.proj.weight"),
+            format!("{block}.attn.proj.bias"),
+            format!("{block}.ls1.gamma"),
+            format!("{block}.norm2.weight"),
+            format!("{block}.norm2.bias"),
+            format!("{block}.mlp.fc1.weight"),
+            format!("{block}.mlp.fc1.bias"),
+            format!("{block}.mlp.fc2.weight"),
+            format!("{block}.mlp.fc2.bias"),
+            format!("{block}.ls2.gamma"),
+        ]);
+    }
+    Ok(names)
+}
+
+pub fn cp_dino_required_weight_names(family: ModelFamily) -> Result<Vec<String>> {
+    Ok(CpDinoWeightManifest::from_family(family)?.required_all())
 }
 
 /// Configuration for the Cellpose-SAM transformer.
@@ -545,6 +757,20 @@ pub fn inspect_cp_sam_checkpoint(
     Ok(index)
 }
 
+pub fn inspect_checkpoint_model_family(path: &std::path::Path) -> Result<ModelFamily> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut index = match ext.as_str() {
+        "" | "pth" | "pt" => inspect_pth_checkpoint(path)?,
+        _ => inspect_safetensors_checkpoint(path)?,
+    };
+    normalize_checkpoint_index_names(&mut index)?;
+    ModelFamily::from_checkpoint_index(&index)
+}
+
 pub fn load_cp_sam_checkpoint_tensor_f32(
     path: &std::path::Path,
     config: &TransformerConfig,
@@ -570,6 +796,32 @@ pub fn load_cp_sam_required_checkpoint_tensors_f32(
         .collect()
 }
 
+pub fn load_cp_dino_required_checkpoint_tensors_f32(
+    path: &std::path::Path,
+    family: ModelFamily,
+) -> Result<(CpSamCheckpointIndex, HashMap<String, OwnedCheckpointTensor>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut index = match ext.as_str() {
+        "" | "pth" | "pt" => inspect_pth_checkpoint(path)?,
+        _ => inspect_safetensors_checkpoint(path)?,
+    };
+    normalize_checkpoint_index_names(&mut index)?;
+    let manifest = CpDinoWeightManifest::from_family(family)?;
+    manifest.validate_required_index(&index)?;
+    let tensors = manifest
+        .required_all()
+        .into_iter()
+        .map(|name| {
+            load_checkpoint_tensor_from_index(path, &index, &name).map(|tensor| (name, tensor))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    Ok((index, tensors))
+}
+
 fn load_cp_sam_checkpoint_tensor_from_index(
     path: &std::path::Path,
     config: &TransformerConfig,
@@ -581,6 +833,27 @@ fn load_cp_sam_checkpoint_tensor_from_index(
         .ok_or_else(|| candle_core::Error::msg(format!("missing CP-SAM tensor {name}")))?;
     let tensor = load_checkpoint_tensor_by_source_name(path, &index.format, info)?;
     let tensor = maybe_interpolate_rel_pos(name, tensor, config)?.to_dtype(DType::F32)?;
+    owned_checkpoint_tensor_from_candle(name, info, tensor)
+}
+
+fn load_checkpoint_tensor_from_index(
+    path: &std::path::Path,
+    index: &CpSamCheckpointIndex,
+    name: &str,
+) -> Result<OwnedCheckpointTensor> {
+    let info = index
+        .tensor(name)
+        .ok_or_else(|| candle_core::Error::msg(format!("missing checkpoint tensor {name}")))?;
+    let tensor = load_checkpoint_tensor_by_source_name(path, &index.format, info)?;
+    let tensor = tensor.to_dtype(DType::F32)?;
+    owned_checkpoint_tensor_from_candle(name, info, tensor)
+}
+
+fn owned_checkpoint_tensor_from_candle(
+    name: &str,
+    info: &CheckpointTensorInfo,
+    tensor: Tensor,
+) -> Result<OwnedCheckpointTensor> {
     let shape = tensor.dims().to_vec();
     let data = tensor
         .flatten_all()?
@@ -852,11 +1125,14 @@ pub fn default_model_dir() -> std::path::PathBuf {
 
 /// Default path for the CP-SAM model.
 pub fn default_model_path() -> std::path::PathBuf {
-    default_model_dir().join("cpsam")
+    model_path_for_name("cpsam")
 }
 
-/// Hugging Face URL for the default CP-SAM model.
-const CPSAM_MODEL_URL: &str = "https://huggingface.co/mouseland/cellpose-sam/resolve/main/cpsam";
+pub fn model_path_for_name(model_name: &str) -> std::path::PathBuf {
+    default_model_dir().join(model_name)
+}
+
+const MODEL_URL_BASE: &str = "https://huggingface.co/mouseland/cellpose-sam/resolve/main/";
 
 /// Download the pretrained CP-SAM model.
 ///
@@ -864,7 +1140,14 @@ const CPSAM_MODEL_URL: &str = "https://huggingface.co/mouseland/cellpose-sam/res
 pub fn download_model(
     verbose: bool,
 ) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let dest = default_model_path();
+    download_model_named("cpsam", verbose)
+}
+
+pub fn download_model_named(
+    model_name: &str,
+    verbose: bool,
+) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let dest = model_path_for_name(model_name);
 
     if dest.exists() {
         if verbose {
@@ -877,7 +1160,10 @@ pub fn download_model(
     std::fs::create_dir_all(&model_dir)?;
 
     if verbose {
-        eprintln!("Downloading CP-SAM model to {} ...", dest.display());
+        eprintln!(
+            "Downloading Cellpose model {model_name} to {} ...",
+            dest.display()
+        );
     }
 
     let client = reqwest::blocking::Client::builder()
@@ -886,10 +1172,12 @@ pub fn download_model(
         .build()?;
 
     if verbose {
-        eprintln!("URL: {}", CPSAM_MODEL_URL);
+        eprintln!("URL: {}{}", MODEL_URL_BASE, model_name);
     }
 
-    let mut response = client.get(CPSAM_MODEL_URL).send()?;
+    let mut response = client
+        .get(format!("{}{}", MODEL_URL_BASE, model_name))
+        .send()?;
 
     if !response.status().is_success() {
         return Err(format!("Download failed with status: {}", response.status()).into());
@@ -943,6 +1231,228 @@ mod tests {
 
         assert_eq!(Backbone::VitH.embed_dim(), 1280);
         assert_eq!(Backbone::VitH.depth(), 32);
+    }
+
+    fn checkpoint_info(name: &str, shape: Vec<usize>) -> CheckpointTensorInfo {
+        CheckpointTensorInfo {
+            name: name.to_string(),
+            source_name: name.to_string(),
+            dtype: "F32".to_string(),
+            shape,
+            contiguous: true,
+        }
+    }
+
+    fn checkpoint_index(entries: &[(&str, Vec<usize>)]) -> CpSamCheckpointIndex {
+        CpSamCheckpointIndex {
+            tensors: entries
+                .iter()
+                .map(|(name, shape)| ((*name).to_string(), checkpoint_info(name, shape.clone())))
+                .collect(),
+            format: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn model_family_maps_python_model_names_and_aliases() {
+        assert_eq!(
+            ModelFamily::from_model_name("cpsam"),
+            Some(ModelFamily::Cpsam)
+        );
+        assert_eq!(
+            ModelFamily::from_model_name("cpsam_v2"),
+            Some(ModelFamily::CpsamV2)
+        );
+        assert_eq!(
+            ModelFamily::from_model_name("cpdino"),
+            Some(ModelFamily::CpdinoVitl)
+        );
+        assert_eq!(
+            ModelFamily::from_model_name("cpdino-vitb"),
+            Some(ModelFamily::CpdinoVitb)
+        );
+        assert_eq!(
+            ModelFamily::from_model_name("cpdino_vitb"),
+            Some(ModelFamily::CpdinoVitb)
+        );
+        assert_eq!(ModelFamily::from_model_name("unknown"), None);
+        assert_eq!(ModelFamily::CpdinoVitl.canonical_model_name(), "cpdino");
+        assert_eq!(
+            ModelFamily::CpdinoVitb.canonical_model_name(),
+            "cpdino-vitb"
+        );
+        assert_eq!(ModelFamily::CpdinoVitl.default_bsize(), 384);
+        assert_eq!(ModelFamily::CpdinoVitb.embed_dim(), 768);
+        assert!(ModelFamily::CpdinoVitl.is_dino());
+        assert!(!ModelFamily::Cpsam.is_dino());
+        assert_eq!(ModelFamily::Cpsam.default_bsize(), 256);
+    }
+
+    #[test]
+    fn model_family_infers_sam_when_cls_token_is_absent() {
+        let index = checkpoint_index(&[
+            ("W2", vec![192, 3, 8, 8]),
+            ("encoder.patch_embed.proj.weight", vec![1024, 3, 8, 8]),
+        ]);
+
+        assert_eq!(
+            ModelFamily::from_checkpoint_index(&index).unwrap(),
+            ModelFamily::Cpsam
+        );
+    }
+
+    #[test]
+    fn model_family_infers_dino_variant_from_patch_feature_dim() {
+        let vitl = checkpoint_index(&[
+            ("W2", vec![192, 3, 8, 8]),
+            ("encoder.cls_token", vec![1, 1, 1024]),
+            ("encoder.patch_embed.proj.weight", vec![1024, 3, 16, 16]),
+        ]);
+        let vitb = checkpoint_index(&[
+            ("W2", vec![192, 3, 8, 8]),
+            ("encoder.cls_token", vec![1, 1, 768]),
+            ("encoder.patch_embed.proj.weight", vec![768, 3, 16, 16]),
+        ]);
+
+        assert_eq!(
+            ModelFamily::from_checkpoint_index(&vitl).unwrap(),
+            ModelFamily::CpdinoVitl
+        );
+        assert_eq!(
+            ModelFamily::from_checkpoint_index(&vitb).unwrap(),
+            ModelFamily::CpdinoVitb
+        );
+    }
+
+    #[test]
+    fn model_family_rejects_unknown_dino_feature_dim() {
+        let index = checkpoint_index(&[
+            ("W2", vec![192, 3, 8, 8]),
+            ("encoder.cls_token", vec![1, 1, 640]),
+            ("encoder.patch_embed.proj.weight", vec![640, 3, 16, 16]),
+        ]);
+
+        let err = ModelFamily::from_checkpoint_index(&index)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown DINO feature dimension 640"));
+    }
+
+    #[test]
+    fn cp_dino_manifest_validates_foundational_tensors() {
+        let mut entries = vec![
+            ("encoder.cls_token", vec![1, 1, 1024]),
+            ("encoder.storage_tokens", vec![1, 4, 1024]),
+            ("encoder.patch_embed.proj.weight", vec![1024, 3, 16, 16]),
+            ("encoder.patch_embed.proj.bias", vec![1024]),
+            ("encoder.norm.weight", vec![1024]),
+            ("encoder.norm.bias", vec![1024]),
+            ("out.weight", vec![192, 1024]),
+            ("out.bias", vec![192]),
+            ("W2", vec![192, 3, 8, 8]),
+        ];
+        let index = checkpoint_index(&entries);
+        let manifest = CpDinoWeightManifest::from_family(ModelFamily::CpdinoVitl).unwrap();
+        manifest.validate_index(&index).unwrap();
+
+        entries.retain(|(name, _)| *name != "encoder.storage_tokens");
+        let missing_index = checkpoint_index(&entries);
+        let err = manifest
+            .validate_index(&missing_index)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("encoder.storage_tokens"));
+    }
+
+    #[test]
+    fn cp_dino_manifest_accepts_checkpoints_without_patch_embed_norm() {
+        let index = checkpoint_index(&[
+            ("encoder.cls_token", vec![1, 1, 768]),
+            ("encoder.storage_tokens", vec![1, 4, 768]),
+            ("encoder.patch_embed.proj.weight", vec![768, 3, 16, 16]),
+            ("encoder.patch_embed.proj.bias", vec![768]),
+            ("encoder.norm.weight", vec![768]),
+            ("encoder.norm.bias", vec![768]),
+            ("out.weight", vec![192, 768]),
+            ("out.bias", vec![192]),
+            ("W2", vec![192, 3, 8, 8]),
+        ]);
+        let manifest = CpDinoWeightManifest::from_family(ModelFamily::CpdinoVitb).unwrap();
+
+        manifest.validate_index(&index).unwrap();
+    }
+
+    #[test]
+    fn cp_dino_family_exposes_block_topology_metadata() {
+        assert_eq!(ModelFamily::CpdinoVitl.dino_depth().unwrap(), 24);
+        assert_eq!(ModelFamily::CpdinoVitl.dino_num_heads().unwrap(), 16);
+        assert_eq!(ModelFamily::CpdinoVitb.dino_depth().unwrap(), 12);
+        assert_eq!(ModelFamily::CpdinoVitb.dino_num_heads().unwrap(), 12);
+        assert!(ModelFamily::Cpsam.dino_depth().is_err());
+    }
+
+    #[test]
+    fn cp_dino_block_weight_names_cover_attention_mlp_and_layerscale() {
+        let vitb = cp_dino_block_weight_names(ModelFamily::CpdinoVitb).unwrap();
+        let vitl = cp_dino_block_weight_names(ModelFamily::CpdinoVitl).unwrap();
+
+        assert_eq!(vitb.len(), 12 * 14);
+        assert_eq!(vitl.len(), 24 * 14);
+        assert!(vitb.contains(&"encoder.blocks.0.attn.qkv.weight".to_string()));
+        assert!(vitb.contains(&"encoder.blocks.0.ls1.gamma".to_string()));
+        assert!(vitb.contains(&"encoder.blocks.0.mlp.fc1.weight".to_string()));
+        assert!(vitb.contains(&"encoder.blocks.11.ls2.gamma".to_string()));
+        assert!(!vitb.contains(&"encoder.blocks.12.norm1.weight".to_string()));
+        assert!(vitl.contains(&"encoder.blocks.23.norm2.bias".to_string()));
+    }
+
+    #[test]
+    fn cp_dino_full_manifest_reports_missing_block_weights_separately_from_core() {
+        let index = checkpoint_index(&[
+            ("encoder.cls_token", vec![1, 1, 768]),
+            ("encoder.storage_tokens", vec![1, 4, 768]),
+            ("encoder.patch_embed.proj.weight", vec![768, 3, 16, 16]),
+            ("encoder.patch_embed.proj.bias", vec![768]),
+            ("encoder.patch_embed.norm.weight", vec![768]),
+            ("encoder.patch_embed.norm.bias", vec![768]),
+            ("encoder.norm.weight", vec![768]),
+            ("encoder.norm.bias", vec![768]),
+            ("out.weight", vec![192, 768]),
+            ("out.bias", vec![192]),
+            ("W2", vec![192, 3, 8, 8]),
+        ]);
+        let manifest = CpDinoWeightManifest::from_family(ModelFamily::CpdinoVitb).unwrap();
+
+        manifest.validate_index(&index).unwrap();
+        let err = manifest
+            .validate_required_index(&index)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("required full-execution tensor"));
+        assert!(err.contains("encoder.blocks.0.norm1.weight"));
+    }
+
+    #[test]
+    fn cp_dino_manifest_rejects_non_dino_family_and_variant_mismatch() {
+        assert!(CpDinoWeightManifest::from_family(ModelFamily::Cpsam).is_err());
+
+        let index = checkpoint_index(&[
+            ("encoder.cls_token", vec![1, 1, 768]),
+            ("encoder.storage_tokens", vec![1, 4, 768]),
+            ("encoder.patch_embed.proj.weight", vec![768, 3, 16, 16]),
+            ("encoder.patch_embed.proj.bias", vec![768]),
+            ("encoder.patch_embed.norm.weight", vec![768]),
+            ("encoder.patch_embed.norm.bias", vec![768]),
+            ("encoder.norm.weight", vec![768]),
+            ("encoder.norm.bias", vec![768]),
+            ("out.weight", vec![192, 768]),
+            ("out.bias", vec![192]),
+            ("W2", vec![192, 3, 8, 8]),
+        ]);
+        let manifest = CpDinoWeightManifest::from_family(ModelFamily::CpdinoVitl).unwrap();
+        let err = manifest.validate_index(&index).unwrap_err().to_string();
+        assert!(err.contains("family mismatch"));
     }
 
     #[test]

@@ -47,9 +47,9 @@ candle-nn = { git = "https://github.com/mahogny/candle.git", branch = "stardist-
 candle-transformers = { git = "https://github.com/mahogny/candle.git", branch = "stardist-integration" }
 
 # Optional neural network backend prototype (Burn)
-burn = { version = "0.21", default-features = false, features = ["std"], optional = true }
-burn-cuda = { version = "0.21", optional = true }
-cudarc = { version = "0.19.9", default-features = false, features = ["cuda-12000"], optional = true }
+burn = { path = "/home/mahogny/github/claude/burn/crates/burn", version = "=0.22.0-pre.2", default-features = false, features = ["std", "extension"], optional = true }
+burn-cuda = { path = "/home/mahogny/github/claude/burn/crates/burn-cuda", version = "=0.22.0-pre.2", optional = true }
+cudarc = { version = "0.19.9", default-features = false, features = ["cuda-12080"], optional = true }
 
 # HTTP for model download
 reqwest = { version = "0.12", features = ["blocking"] }

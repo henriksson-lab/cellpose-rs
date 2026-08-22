@@ -79,7 +79,7 @@ pub fn logger_setup(
     }
 
     Ok(LoggerSetup {
-        logger_name: "cellpose.io",
+        logger_name: "cellpose",
         log_file,
         stdout_file_replacement: stdout_file_replacement.map(Path::to_path_buf),
     })
@@ -130,18 +130,19 @@ pub fn remove_model(filename: &Path, delete: bool) -> Result<()> {
     let model_dir = crate::network::default_model_dir();
     fs::create_dir_all(&model_dir)?;
     let list_path = crate::models::model_list_path();
-    let models = crate::models::get_user_models()?;
+    let mut models = crate::models::get_user_models()?;
+    let Some(index) = models.iter().position(|model| model == filename) else {
+        return Err(CellposeError::Image(format!(
+            "filename not found: {filename}"
+        )));
+    };
+    models.remove(index);
     let mut file = File::create(&list_path)?;
     for model in &models {
         writeln!(file, "{}", model)?;
     }
     if delete {
-        let fname = models.last().ok_or_else(|| {
-            CellposeError::Image(format!(
-                "cannot delete model {filename}: custom model list is empty"
-            ))
-        })?;
-        fs::remove_file(model_dir.join(fname))?;
+        fs::remove_file(model_dir.join(filename))?;
     }
     Ok(())
 }
@@ -206,21 +207,21 @@ pub fn save_rois(
     prefix: &str,
     pad: bool,
 ) -> Result<PathBuf> {
+    let out_path = roi_zip_path(file_name);
+    if masks.iter().all(|&label| label <= 0) {
+        log::warn!("no masks found, will not save ImageJ ROIs to .zip archive");
+        return Ok(out_path);
+    }
+
     let outlines = crate::utils::outlines_list(masks, 1000, multiprocessing);
     let labels = sorted_nonzero_labels(masks);
     let max_label = labels.last().copied().unwrap_or(0);
-    if pad && max_label <= 0 {
-        return Err(CellposeError::Image(
-            "save_rois cannot pad ROI labels for an empty mask".into(),
-        ));
-    }
     let n_digits = if pad && max_label > 0 {
         ((max_label as f64).log10().floor() as usize) + 1
     } else {
         0
     };
 
-    let out_path = roi_zip_path(file_name);
     let file = File::create(&out_path)?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -1703,6 +1704,12 @@ pub fn save_masks(
                 flow1,
             )?;
         }
+        if let Some(flow2) = flows.get(2) {
+            imsave(
+                &flow_dir.join(format!("{}_cellprob{}.tif", basename, options.suffix)),
+                flow2,
+            )?;
+        }
     }
 
     if options.save_mpl && png && save_mpl_shape_supported(images) {
@@ -2651,7 +2658,7 @@ mod tests {
         assert_eq!(loaded[IxDyn(&[1, 0])], 2.0);
 
         let converted = imread_2d(&dir.join("img_seg.npy")).unwrap();
-        assert_eq!(converted.shape(), &[2, 3, 3]);
+        assert_eq!(converted.shape(), &[2, 3, 1]);
         assert_eq!(converted[IxDyn(&[0, 1, 0])], 1.0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2764,11 +2771,11 @@ mod tests {
             Some(stdout.as_path())
         );
         let (logger_name, log_file) = setup.as_python_tuple();
-        assert_eq!(logger_name, "cellpose.io");
+        assert_eq!(logger_name, "cellpose");
         assert_eq!(log_file, dir.join("run.log").as_path());
 
         let (logger_name, log_file) = setup.into_tuple();
-        assert_eq!(logger_name, "cellpose.io");
+        assert_eq!(logger_name, "cellpose");
         assert_eq!(log_file, dir.join("run.log"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2868,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_model_preserves_python_list_rewrite_behavior() {
+    fn test_remove_model_removes_requested_filename_like_python() {
         let dir = std::env::temp_dir().join("cellpose_test_remove_model_python_behavior");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2883,7 +2890,9 @@ mod tests {
         remove_model(Path::new("alpha"), false).unwrap();
 
         let contents = fs::read_to_string(dir.join(crate::models::MODEL_LIST_FILENAME)).unwrap();
-        assert_eq!(contents, "alpha\nbeta\n");
+        assert_eq!(contents, "beta\n");
+        let err = remove_model(Path::new("gamma"), false).unwrap_err();
+        assert!(err.to_string().contains("filename not found: gamma"));
         match previous {
             Some(value) => std::env::set_var("CELLPOSE_LOCAL_MODELS_PATH", value),
             None => std::env::remove_var("CELLPOSE_LOCAL_MODELS_PATH"),
@@ -2982,6 +2991,34 @@ mod tests {
 
         assert!(dir.join("img0_cp_masks.png").exists());
         assert!(!dir.join("img1_cp_masks.png").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_masks_save_flows_writes_cellprob_tiff_like_python() {
+        let dir = std::env::temp_dir().join("cellpose_test_save_flows_cellprob");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let image_path = dir.join("img.png");
+        let masks = ArrayD::from_elem(IxDyn(&[3, 3]), 1.0f32);
+        let flows = vec![
+            ArrayD::from_elem(IxDyn(&[3, 3, 3]), 2.0f32),
+            ArrayD::from_elem(IxDyn(&[2, 3, 3]), 0.5f32),
+            ArrayD::from_elem(IxDyn(&[3, 3]), 0.25f32),
+        ];
+        let options = SaveMasksOptions {
+            save_flows: true,
+            savedir: Some(&dir),
+            ..SaveMasksOptions::default()
+        };
+
+        save_masks(None, &masks, &flows, &image_path, &options).unwrap();
+
+        assert!(dir.join("img_flows_cp_masks.tif").exists());
+        assert!(dir.join("img_dP_cp_masks.tif").exists());
+        assert!(dir.join("img_cellprob_cp_masks.tif").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3288,16 +3325,15 @@ mod tests {
     }
 
     #[test]
-    fn test_save_rois_empty_mask_with_pad_matches_python_error() {
+    fn test_save_rois_empty_mask_skips_zip_like_python() {
         let dir = std::env::temp_dir().join("cellpose_test_save_rois_empty_pad");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let image_path = dir.join("img.png");
         let masks = Array2::<i32>::zeros((4, 4));
 
-        let err = save_rois(&masks, &image_path, None, "", true)
-            .expect_err("empty padded ROI labels should fail like Python log10(0)");
-        assert!(err.to_string().contains("empty mask"));
+        let zip_path = save_rois(&masks, &image_path, None, "", true).unwrap();
+        assert_eq!(zip_path, dir.join("img_rois.zip"));
         assert!(!dir.join("img_rois.zip").exists());
 
         let _ = fs::remove_dir_all(&dir);

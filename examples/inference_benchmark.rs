@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cellpose::core::Device;
 use cellpose::io;
-use cellpose::models::{CellposeModel, EvalParams, EvalTiming, InferenceBackend};
+use cellpose::models::{
+    CellposeModel, EvalParams, EvalTiming, InferenceBackend, DEFAULT_MODEL_NAME,
+};
 use serde::Serialize;
 
 #[derive(Debug)]
@@ -309,7 +311,7 @@ fn parse_args() -> Result<Args, String> {
         image_path: None,
         dir: None,
         image_list: None,
-        pretrained_model: PathBuf::from("cpsam"),
+        pretrained_model: PathBuf::from(DEFAULT_MODEL_NAME),
         backend: InferenceBackend::Candle,
         device: Device::Cpu,
         diameter: None,
