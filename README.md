@@ -2,8 +2,9 @@
 
 Rust translation of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
 
-* 2026-06-28: vendored candle with 3d support
-* 2026-06-27: each file passes 2 audits. real data testing still needed though
+* 2026-08-23: Update to latest cellpose. Rewritten for latest Burn. Burn needs upstream patching for performance, so for now linking to my fork. Still await PRs to Candle to be accepted
+* 2026-06-28: Vendored candle with 3d support
+* 2026-06-27: Each file passes 2 audits. real data testing still needed though
 * 2026-06-25: Proper audit is ongoing
 
 
@@ -269,12 +270,12 @@ from Rust as `cellpose::InferenceBackend`.
 The Burn prototype is available for backend development:
 
 ```bash
-cargo test --features burn-ndarray burn_backend
+cargo test --features burn-flex burn_backend
 cargo test -p cellpose-cli --features burn backend_accepts_burn_for_future_feature_gating
 ```
 
 This verifies Burn weight staging, tensor conversion, and the executable
-ndarray prototype. `burn_backend::BurnCpsamModel` implements the shared
+Flex prototype. `burn_backend::BurnCpsamModel` implements the shared
 `InferenceNetwork` contract, and Burn model construction uses the same
 backend-neutral CP-SAM checkpoint index as the Candle loader.
 
@@ -283,7 +284,7 @@ Additional compile-checked Burn backend feature sets are available:
 ```bash
 cargo check --features burn-cuda --all-targets
 cargo check --features burn-wgpu --all-targets
-cargo check --features burn-ndarray --all-targets
+cargo check --features burn-flex --all-targets
 ```
 
 On the Quadro RTX 5000 / CUDA 12.8 test machine, the real-checkpoint Burn CUDA
@@ -366,6 +367,32 @@ from existing `ok` rows and reruns only missing, failed, skipped, or timed-out
 rows. To include mask artifact paths for deeper overlap parity checks, call the
 script directly:
 
+Current benchmark snapshot: see
+[`benchmark-results/matrix/README-benchmark.md`](benchmark-results/matrix/README-benchmark.md).
+The CPDINO CPU rows use Burn Flex. The original `burn-flex` baseline was much
+slower than PyTorch CPU on the same single-image benchmark, and stage timing
+localized the gap to the DINO transformer encoder. On `cpdino-vitb`, that
+baseline timing split the 12 DINO blocks into roughly 27.6s attention core,
+17.4s MLP, 5.0s qkv projection, and 1.6s output projection.
+The real CPDINO tile shape is about `[1, 2309, 768]` after the upstream DINO
+stride-8 patch embedding. For local x86-64 AVX-512 testing, `--features
+burn-flex-x86-v4-rayon` maps to Burn's `x86-v4` kernels and enables Rayon. With
+the local Burn Flex naive-attention cutoff and head-parallel naive attention
+experiment, the no-timing CPU probe improved `cpdino-vitb` from about 41.0s to
+14.4s and `cpdino` from about 114.8s to 32.0s. The tradeoff is higher Rust RSS
+from materialized per-head attention score buffers.
+
+For CUDA, use warmed runs when comparing CPDINO. Single cold Burn CUDA runs are
+dominated by first-use CubeCL kernel compilation/autotune. With one warmup pass
+and three measured passes on `img08.png`, `cpdino-vitb` is 1.73s Rust vs 0.83s
+Python and `cpdino` is 3.26s Rust vs 1.26s Python. A PyTorch operator probe at
+the actual `cpdino-vitb` token shape shows the remaining gap is mainly Burn
+CUDA attention throughput, with linears/MLP also slower; the Rust forward
+structure matches the upstream CPDINO flow. A local Burn CubeCL autotune patch
+that skips blackbox attention candidates whose stage shape cannot divide the
+query sequence reduces the `cpdino-vitb` cold probe from 50.23s to 21.39s while
+leaving warmed performance close to baseline at 1.75s.
+
 ```bash
 python3 tools/benchmark_matrix.py \
   --image-list demodata/demo5_images.txt \
@@ -379,7 +406,7 @@ The matrix selects the Rust backend by model/device:
 | Model family | Rust CPU | Rust GPU | Python |
 | --- | --- | --- | --- |
 | `cpsam`, `cpsam_v2` | Candle CPU | Candle CUDA | PyTorch CPU/CUDA |
-| `cpdino`, `cpdino-vitb` | Burn ndarray | Burn CUDA | PyTorch CPU/CUDA |
+| `cpdino`, `cpdino-vitb` | Burn Flex | Burn CUDA | PyTorch CPU/CUDA |
 
 Inference time includes tiling, normalization, network forward pass, flow
 dynamics, and mask computation. RSS is the process peak resident set size from

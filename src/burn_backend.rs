@@ -3,15 +3,15 @@
 //! Keeping it behind `--features burn-*` gives the prototype a real compile
 //! surface without changing the validated Candle default path.
 
-#[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 use ndarray::Array2;
 use ndarray::Array4;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 use std::sync::Mutex;
-#[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 use std::time::Instant;
 
 use crate::core::{InferenceBatchOutput, InferenceNetwork, RunNetTiming};
@@ -25,7 +25,7 @@ use burn as _;
 
 /// Human-readable status for the feature-gated Burn backend.
 pub const STATUS: &str =
-    "Burn backend was compiled without an executable Burn tensor backend; rebuild with --features burn-ndarray or --features burn-cuda";
+    "Burn backend was compiled without an executable Burn tensor backend; rebuild with --features burn-flex or --features burn-cuda";
 
 /// Return the current unsupported-backend error for explicit Burn selection.
 pub fn unsupported_backend_error() -> CellposeError {
@@ -38,8 +38,8 @@ pub struct BurnCpsamModel {
     pub config: TransformerConfig,
     pub checkpoint: CpSamCheckpointIndex,
     pub weights: BurnCpSamWeights,
-    #[cfg(feature = "burn-ndarray")]
-    ndarray_tensors: Mutex<Option<BurnCpsamTensors>>,
+    #[cfg(feature = "burn-flex")]
+    flex_tensors: Mutex<Option<BurnCpsamTensors>>,
     #[cfg(feature = "burn-cuda")]
     cuda_tensors: Mutex<Option<BurnCpsamTensors>>,
 }
@@ -50,8 +50,8 @@ pub struct BurnCpdinoModel {
     pub config: TransformerConfig,
     pub checkpoint: CpSamCheckpointIndex,
     pub weights: BurnCpDinoWeights,
-    #[cfg(feature = "burn-ndarray")]
-    ndarray_tensors: Mutex<Option<BurnCpDinoNoRopeTensors>>,
+    #[cfg(feature = "burn-flex")]
+    flex_tensors: Mutex<Option<BurnCpDinoNoRopeTensors>>,
     #[cfg(feature = "burn-cuda")]
     cuda_tensors: Mutex<Option<BurnCpDinoNoRopeTensors>>,
 }
@@ -554,14 +554,34 @@ impl BurnCpDinoBlockTensors {
         tokens: burn::tensor::Tensor<3>,
         rope: Option<(burn::tensor::Tensor<2>, burn::tensor::Tensor<2>)>,
     ) -> burn::tensor::Tensor<3> {
+        self.attention_with_timing(tokens, rope, None, None)
+            .expect("Burn CPDINO attention timing sync failed")
+    }
+
+    fn attention_with_timing(
+        &self,
+        tokens: burn::tensor::Tensor<3>,
+        rope: Option<(burn::tensor::Tensor<2>, burn::tensor::Tensor<2>)>,
+        device: Option<&burn::tensor::Device>,
+        mut timing: Option<&mut TransformerForwardTiming>,
+    ) -> Result<burn::tensor::Tensor<3>> {
         let [batch, token_count, channels] = tokens.dims();
         let head_dim = channels / self.num_heads;
+        let t0 = Instant::now();
         let normalized = layer_norm_rank3_last_dim(
             tokens,
             self.norm1_weight.clone(),
             self.norm1_bias.clone(),
             1e-6,
         );
+        if let Some(device) = device {
+            sync_burn_for_timing(device, timing.is_some())?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.cpdino_norm_s += t0.elapsed().as_secs_f64();
+        }
+
+        let t0 = Instant::now();
         let qkv = burn::tensor::module::linear(
             normalized,
             self.qkv_weight.clone(),
@@ -573,28 +593,64 @@ impl BurnCpDinoBlockTensors {
         let q: burn::tensor::Tensor<4> = qkv.clone().narrow(0, 0, 1).squeeze_dim(0);
         let k: burn::tensor::Tensor<4> = qkv.clone().narrow(0, 1, 1).squeeze_dim(0);
         let v: burn::tensor::Tensor<4> = qkv.narrow(0, 2, 1).squeeze_dim(0);
+        if let Some(device) = device {
+            sync_burn_for_timing(device, timing.is_some())?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.cpdino_qkv_s += t0.elapsed().as_secs_f64();
+        }
+
+        let t0 = Instant::now();
         let (q, k) = if let Some((sin, cos)) = rope {
             cpdino_apply_rope_to_qk(q, k, sin, cos)
         } else {
             (q, k)
         };
-        let q = q.reshape([batch * self.num_heads, token_count, head_dim]);
-        let k = k.reshape([batch * self.num_heads, token_count, head_dim]);
-        let v = v.reshape([batch * self.num_heads, token_count, head_dim]);
+        if let Some(device) = device {
+            sync_burn_for_timing(device, timing.is_some())?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.cpdino_rope_s += t0.elapsed().as_secs_f64();
+        }
 
-        let scores = (q * (1.0 / (head_dim as f64).sqrt())).matmul(k.swap_dims(1, 2));
-        let attn = burn::tensor::activation::softmax(scores, 2);
-        let values = attn.matmul(v);
+        let t0 = Instant::now();
+        let values = burn::tensor::module::attention(
+            q,
+            k,
+            v,
+            None,
+            None,
+            burn::backend::ops::AttentionModuleOptions {
+                scale: None,
+                softcap: None,
+                is_causal: false,
+            },
+        );
+        if let Some(device) = device {
+            sync_burn_for_timing(device, timing.is_some())?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.cpdino_attention_core_s += t0.elapsed().as_secs_f64();
+        }
+
+        let t0 = Instant::now();
         let values: burn::tensor::Tensor<4> =
             values.reshape([batch, self.num_heads, token_count, head_dim]);
         let values = values
             .permute([0, 2, 1, 3])
             .reshape([batch, token_count, channels]);
-        burn::tensor::module::linear(
+        let projected = burn::tensor::module::linear(
             values,
             self.proj_weight.clone(),
             Some(self.proj_bias.clone()),
-        )
+        );
+        if let Some(device) = device {
+            sync_burn_for_timing(device, timing.is_some())?;
+        }
+        if let Some(t) = timing.as_deref_mut() {
+            t.cpdino_projection_s += t0.elapsed().as_secs_f64();
+        }
+        Ok(projected)
     }
 
     fn mlp(&self, tokens: burn::tensor::Tensor<3>) -> burn::tensor::Tensor<3> {
@@ -610,6 +666,21 @@ impl BurnCpDinoBlockTensors {
             Some(self.fc1_bias.clone()),
         ));
         burn::tensor::module::linear(hidden, self.fc2_weight.clone(), Some(self.fc2_bias.clone()))
+    }
+
+    fn mlp_with_timing(
+        &self,
+        tokens: burn::tensor::Tensor<3>,
+        device: &burn::tensor::Device,
+        mut timing: Option<&mut TransformerForwardTiming>,
+    ) -> Result<burn::tensor::Tensor<3>> {
+        let t0 = Instant::now();
+        let output = self.mlp(tokens);
+        sync_burn_for_timing(device, timing.is_some())?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.cpdino_mlp_s += t0.elapsed().as_secs_f64();
+        }
+        Ok(output)
     }
 
     pub fn forward_no_rope(&self, tokens: burn::tensor::Tensor<3>) -> burn::tensor::Tensor<3> {
@@ -633,6 +704,28 @@ impl BurnCpDinoBlockTensors {
                 .clone()
                 .reshape([1, 1, self.ls2_gamma.dims()[0]]);
         tokens + mlp
+    }
+
+    pub fn forward_with_timing(
+        &self,
+        tokens: burn::tensor::Tensor<3>,
+        rope: Option<(burn::tensor::Tensor<2>, burn::tensor::Tensor<2>)>,
+        device: &burn::tensor::Device,
+        mut timing: Option<&mut TransformerForwardTiming>,
+    ) -> Result<burn::tensor::Tensor<3>> {
+        let attention =
+            self.attention_with_timing(tokens.clone(), rope, Some(device), timing.as_deref_mut())?
+                * self
+                    .ls1_gamma
+                    .clone()
+                    .reshape([1, 1, self.ls1_gamma.dims()[0]]);
+        let tokens = tokens + attention;
+        let mlp = self.mlp_with_timing(tokens.clone(), device, timing.as_deref_mut())?
+            * self
+                .ls2_gamma
+                .clone()
+                .reshape([1, 1, self.ls2_gamma.dims()[0]]);
+        Ok(tokens + mlp)
     }
 }
 
@@ -810,7 +903,16 @@ impl BurnCpDinoNoRopeTensors {
             }
 
             let t0 = Instant::now();
-            tokens = block.forward(tokens, Some((sin, cos)));
+            tokens = if timing.is_some() {
+                block.forward_with_timing(
+                    tokens,
+                    Some((sin, cos)),
+                    &device,
+                    timing.as_deref_mut(),
+                )?
+            } else {
+                block.forward(tokens, Some((sin, cos)))
+            };
             sync_burn_for_timing(&device, timing.is_some())?;
             if let Some(t) = timing.as_deref_mut() {
                 t.encoder_s += t0.elapsed().as_secs_f64();
@@ -883,8 +985,8 @@ impl BurnCpsamModel {
             config,
             checkpoint,
             weights,
-            #[cfg(feature = "burn-ndarray")]
-            ndarray_tensors: Mutex::new(None),
+            #[cfg(feature = "burn-flex")]
+            flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
             cuda_tensors: Mutex::new(None),
         }
@@ -900,8 +1002,8 @@ impl BurnCpsamModel {
             config,
             checkpoint,
             weights,
-            #[cfg(feature = "burn-ndarray")]
-            ndarray_tensors: Mutex::new(None),
+            #[cfg(feature = "burn-flex")]
+            flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
             cuda_tensors: Mutex::new(None),
         })
@@ -919,7 +1021,7 @@ impl BurnCpsamModel {
         Ok((predictions, styles))
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn forward_tiles_with_backend(
         &self,
         tiles: &Array4<f32>,
@@ -968,14 +1070,14 @@ impl BurnCpsamModel {
         })
     }
 
-    #[cfg(feature = "burn-ndarray")]
-    fn with_ndarray_tensors<R>(
+    #[cfg(feature = "burn-flex")]
+    fn with_flex_tensors<R>(
         &self,
         device: &burn::tensor::Device,
         f: impl FnOnce(&BurnCpsamTensors) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self.ndarray_tensors.lock().map_err(|_| {
-            CellposeError::Model("Burn ndarray tensor cache mutex was poisoned".to_string())
+        let mut guard = self.flex_tensors.lock().map_err(|_| {
+            CellposeError::Model("Burn Flex tensor cache mutex was poisoned".to_string())
         })?;
         if guard.is_none() {
             *guard = Some(load_burn_cpsam_tensors(
@@ -984,7 +1086,7 @@ impl BurnCpsamModel {
                 device,
             )?);
         }
-        f(guard.as_ref().expect("Burn ndarray cache initialized"))
+        f(guard.as_ref().expect("Burn Flex cache initialized"))
     }
 
     #[cfg(feature = "burn-cuda")]
@@ -1006,19 +1108,19 @@ impl BurnCpsamModel {
         f(guard.as_ref().expect("Burn CUDA cache initialized"))
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     fn forward_tiles_impl(
         &self,
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
-        let device = burn::tensor::Device::ndarray();
-        self.with_ndarray_tensors(&device, |tensors| {
+        let device = burn::tensor::Device::flex();
+        self.with_flex_tensors(&device, |tensors| {
             self.forward_tiles_with_backend(tiles, &device, tensors, timing)
         })
     }
 
-    #[cfg(all(feature = "burn-cuda", not(feature = "burn-ndarray")))]
+    #[cfg(all(feature = "burn-cuda", not(feature = "burn-flex")))]
     fn forward_tiles_impl(
         &self,
         tiles: &Array4<f32>,
@@ -1030,7 +1132,7 @@ impl BurnCpsamModel {
         })
     }
 
-    #[cfg(not(any(feature = "burn-ndarray", feature = "burn-cuda")))]
+    #[cfg(not(any(feature = "burn-flex", feature = "burn-cuda")))]
     fn forward_tiles_impl(
         &self,
         _tiles: &Array4<f32>,
@@ -1053,8 +1155,8 @@ impl BurnCpdinoModel {
             config,
             checkpoint,
             weights,
-            #[cfg(feature = "burn-ndarray")]
-            ndarray_tensors: Mutex::new(None),
+            #[cfg(feature = "burn-flex")]
+            flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
             cuda_tensors: Mutex::new(None),
         }
@@ -1074,7 +1176,7 @@ impl BurnCpdinoModel {
         ))
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn forward_tiles_with_backend(
         &self,
         tiles: &Array4<f32>,
@@ -1127,14 +1229,14 @@ impl BurnCpdinoModel {
         })
     }
 
-    #[cfg(feature = "burn-ndarray")]
-    fn with_ndarray_tensors<R>(
+    #[cfg(feature = "burn-flex")]
+    fn with_flex_tensors<R>(
         &self,
         device: &burn::tensor::Device,
         f: impl FnOnce(&BurnCpDinoNoRopeTensors) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self.ndarray_tensors.lock().map_err(|_| {
-            CellposeError::Model("Burn ndarray CPDINO tensor cache mutex was poisoned".to_string())
+        let mut guard = self.flex_tensors.lock().map_err(|_| {
+            CellposeError::Model("Burn Flex CPDINO tensor cache mutex was poisoned".to_string())
         })?;
         if guard.is_none() {
             *guard = Some(load_burn_cpdino_no_rope_tensors(
@@ -1143,9 +1245,7 @@ impl BurnCpdinoModel {
                 self.config.ps,
             )?);
         }
-        f(guard
-            .as_ref()
-            .expect("Burn ndarray CPDINO cache initialized"))
+        f(guard.as_ref().expect("Burn Flex CPDINO cache initialized"))
     }
 
     #[cfg(feature = "burn-cuda")]
@@ -1167,19 +1267,19 @@ impl BurnCpdinoModel {
         f(guard.as_ref().expect("Burn CUDA CPDINO cache initialized"))
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     fn forward_tiles_impl(
         &self,
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
-        let device = burn::tensor::Device::ndarray();
-        self.with_ndarray_tensors(&device, |tensors| {
+        let device = burn::tensor::Device::flex();
+        self.with_flex_tensors(&device, |tensors| {
             self.forward_tiles_with_backend(tiles, &device, tensors, timing)
         })
     }
 
-    #[cfg(all(feature = "burn-cuda", not(feature = "burn-ndarray")))]
+    #[cfg(all(feature = "burn-cuda", not(feature = "burn-flex")))]
     fn forward_tiles_impl(
         &self,
         tiles: &Array4<f32>,
@@ -1191,7 +1291,7 @@ impl BurnCpdinoModel {
         })
     }
 
-    #[cfg(not(any(feature = "burn-ndarray", feature = "burn-cuda")))]
+    #[cfg(not(any(feature = "burn-flex", feature = "burn-cuda")))]
     fn forward_tiles_impl(
         &self,
         _tiles: &Array4<f32>,
@@ -1208,8 +1308,8 @@ impl Clone for BurnCpsamModel {
             config: self.config.clone(),
             checkpoint: self.checkpoint.clone(),
             weights: self.weights.clone(),
-            #[cfg(feature = "burn-ndarray")]
-            ndarray_tensors: Mutex::new(None),
+            #[cfg(feature = "burn-flex")]
+            flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
             cuda_tensors: Mutex::new(None),
         }
@@ -1223,8 +1323,8 @@ impl Clone for BurnCpdinoModel {
             config: self.config.clone(),
             checkpoint: self.checkpoint.clone(),
             weights: self.weights.clone(),
-            #[cfg(feature = "burn-ndarray")]
-            ndarray_tensors: Mutex::new(None),
+            #[cfg(feature = "burn-flex")]
+            flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
             cuda_tensors: Mutex::new(None),
         }
@@ -1327,7 +1427,7 @@ pub fn checkpoint_linear_weight_to_burn(
     Ok(burn::tensor::Tensor::<2>::from_data(data, device))
 }
 
-#[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 fn sync_burn_for_timing(device: &burn::tensor::Device, enabled: bool) -> Result<()> {
     if enabled {
         device
@@ -1337,7 +1437,7 @@ fn sync_burn_for_timing(device: &burn::tensor::Device, enabled: bool) -> Result<
     Ok(())
 }
 
-#[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 fn burn_tensor4_to_array(tensor: burn::tensor::Tensor<4>) -> Result<Array4<f32>> {
     let [batch, channels, height, width] = tensor.dims();
     let data = tensor
@@ -1348,7 +1448,7 @@ fn burn_tensor4_to_array(tensor: burn::tensor::Tensor<4>) -> Result<Array4<f32>>
         .map_err(|e| CellposeError::Shape(e.to_string()))
 }
 
-#[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 fn burn_tensor2_to_array(tensor: burn::tensor::Tensor<2>) -> Result<Array2<f32>> {
     let [batch, channels] = tensor.dims();
     let data = tensor
@@ -2154,7 +2254,7 @@ mod tests {
         BurnCpsamModel,
     };
     use crate::core::InferenceNetwork;
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     use crate::core::RunNetTiming;
     use crate::network::{
         cp_dino_block_weight_names, cp_dino_core_weight_names, cp_sam_required_weight_names,
@@ -2290,7 +2390,7 @@ mod tests {
         tensors
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_tiny_cpdino_weights(
         embed_dim: usize,
         patch_size: usize,
@@ -2331,7 +2431,7 @@ mod tests {
         BurnCpDinoWeights::from_core_tensors(ModelFamily::CpdinoVitb, tensors).unwrap()
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn add_tiny_cpdino_block_weights(
         weights: &mut BurnCpDinoWeights,
         block_index: usize,
@@ -2369,7 +2469,7 @@ mod tests {
         insert("ls2.gamma", vec![embed_dim], 0.0);
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_tiny_cpdino_no_rope_weights(
         embed_dim: usize,
         patch_size: usize,
@@ -2383,7 +2483,7 @@ mod tests {
         weights
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_patch_embed_weights(config: &TransformerConfig) -> BurnCpSamWeights {
         let img_size = config.bsize;
         let grid = img_size / config.ps;
@@ -2420,7 +2520,7 @@ mod tests {
         BurnCpSamWeights { tensors }
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_neck_weights(config: &TransformerConfig) -> BurnCpSamWeights {
         let embed_dim = config.backbone.embed_dim();
         let out_chans = 256;
@@ -2482,7 +2582,7 @@ mod tests {
         BurnCpSamWeights { tensors }
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_block_mlp_weights(block_index: usize, dim: usize, mlp_dim: usize) -> BurnCpSamWeights {
         let prefix = format!("encoder.blocks.{block_index}");
         let mut tensors = HashMap::new();
@@ -2543,7 +2643,7 @@ mod tests {
         BurnCpSamWeights { tensors }
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_block_attention_weights(
         block_index: usize,
         dim: usize,
@@ -2627,13 +2727,13 @@ mod tests {
         BurnCpSamWeights { tensors }
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn merge_fake_weights(mut left: BurnCpSamWeights, right: BurnCpSamWeights) -> BurnCpSamWeights {
         left.tensors.extend(right.tensors);
         left
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_encoder_weights(config: &TransformerConfig) -> BurnCpSamWeights {
         let mut weights =
             merge_fake_weights(fake_patch_embed_weights(config), fake_neck_weights(config));
@@ -2651,7 +2751,7 @@ mod tests {
         weights
     }
 
-    #[cfg(any(feature = "burn-ndarray", feature = "burn-cuda"))]
+    #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
     fn fake_cpsam_weights(config: &TransformerConfig) -> BurnCpSamWeights {
         merge_fake_weights(fake_encoder_weights(config), fake_head_weights(config))
     }
@@ -2759,10 +2859,10 @@ mod tests {
         assert_eq!(model.weights.family, ModelFamily::CpdinoVitb);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_cpdino_patch_embed_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_cpdino_patch_embed_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let patch_size = 16;
         let weights = BurnCpDinoWeights::from_core_tensors(
             ModelFamily::CpdinoVitb,
@@ -2796,10 +2896,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn staged_cpdino_patch_embed_uses_identity_norm_when_checkpoint_omits_it() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let mut tensors = fake_cpdino_core_weights(ModelFamily::CpdinoVitb);
         tensors.remove("encoder.patch_embed.norm.weight");
         tensors.remove("encoder.patch_embed.norm.bias");
@@ -2819,10 +2919,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_patch_embed_forward_returns_patch_tokens() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 4;
         let embed_dim = 2;
         let weights = fake_tiny_cpdino_weights(embed_dim, patch_size, 3);
@@ -2835,10 +2935,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[1, 9, embed_dim]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_patch_embed_forward_reports_grid_and_uses_no_padding_for_ps16() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 16;
         let embed_dim = 2;
         let weights = fake_tiny_cpdino_weights(embed_dim, patch_size, 3);
@@ -2852,10 +2952,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[1, 2, embed_dim]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_patch_embed_slices_weights_to_runtime_input_channels() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 4;
         let embed_dim = 2;
         let weights = fake_tiny_cpdino_weights(embed_dim, patch_size, 3);
@@ -2876,10 +2976,10 @@ mod tests {
         assert_eq!(super::cpdino_patch_padding(16), 0);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_cpdino_head_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_cpdino_head_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let patch_size = 2;
         let nout = 3;
         let embed_dim = 4;
@@ -2903,10 +3003,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn staged_cpdino_tokens_convert_and_prefix_patch_tokens() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 2;
         let nout = 3;
         let embed_dim = 4;
@@ -2928,10 +3028,10 @@ mod tests {
         assert_eq!(prefixed.into_data().shape.as_slice(), &[2, 11, embed_dim]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_head_forward_matches_pixel_output_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 2;
         let nout = 3;
         let embed_dim = 4;
@@ -2944,10 +3044,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 4, 6]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_head_forward_drops_cls_and_storage_tokens() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 2;
         let nout = 3;
         let embed_dim = 4;
@@ -2962,10 +3062,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 4, 6]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn staged_cpdino_tensors_load_all_non_block_components() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 4;
         let nout = 3;
         let embed_dim = 2;
@@ -2987,10 +3087,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_staged_forward_without_blocks_preserves_patch_grid_output_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 4;
         let nout = 3;
         let embed_dim = 2;
@@ -3003,10 +3103,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 12, 12]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_cpdino_block_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_cpdino_block_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let embed_dim = 12;
         let mut weights = fake_tiny_cpdino_weights(embed_dim, 4, 3);
         add_tiny_cpdino_block_weights(&mut weights, 0, embed_dim, embed_dim * 4);
@@ -3036,10 +3136,10 @@ mod tests {
         assert_eq!(block.ls2_gamma.into_data().shape.as_slice(), &[embed_dim]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn staged_cpdino_block_loader_masks_k_bias_like_dinov3() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let embed_dim = 12;
         let mut weights = fake_tiny_cpdino_weights(embed_dim, 4, 3);
         add_tiny_cpdino_block_weights(&mut weights, 0, embed_dim, embed_dim * 4);
@@ -3059,10 +3159,10 @@ mod tests {
         assert!(bias[2 * embed_dim..].iter().all(|value| *value == 1.0));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_block_forward_no_rope_preserves_token_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let embed_dim = 12;
         let mut weights = fake_tiny_cpdino_weights(embed_dim, 4, 3);
         add_tiny_cpdino_block_weights(&mut weights, 0, embed_dim, embed_dim * 4);
@@ -3074,10 +3174,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[2, 9, embed_dim]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn cpdino_rope_sincos_matches_centered_separate_coordinates() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let rope = super::BurnCpDinoRope {
             periods: vec![1.0],
             head_dim: 4,
@@ -3089,10 +3189,10 @@ mod tests {
         assert_eq!(cos.into_data().try_into_vec::<f32>().unwrap(), vec![1.0; 4]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn cpdino_rope_apply_leaves_prefix_tokens_unrotated() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let q = burn::tensor::Tensor::<4>::from_data(
             burn::tensor::TensorData::new(
                 vec![10.0, 11.0, 12.0, 13.0, 1.0, 2.0, 3.0, 4.0],
@@ -3117,10 +3217,10 @@ mod tests {
         assert_eq!(k.into_data().try_into_vec::<f32>().unwrap(), expected);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_no_rope_forward_runs_all_staged_blocks() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 4;
         let nout = 3;
         let embed_dim = 12;
@@ -3138,10 +3238,10 @@ mod tests {
         assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 12, 12]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_cpdino_rope_forward_runs_all_staged_blocks() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_size = 4;
         let nout = 3;
         let embed_dim = 48;
@@ -3173,11 +3273,11 @@ mod tests {
         );
         let tiles = Array4::<f32>::zeros((1, 3, 256, 256));
         let err = model.forward_tiles(&tiles, None).unwrap_err();
-        #[cfg(feature = "burn-ndarray")]
+        #[cfg(feature = "burn-flex")]
         assert!(err
             .to_string()
             .contains("missing staged Burn tensor encoder.patch_embed.proj.weight"));
-        #[cfg(not(feature = "burn-ndarray"))]
+        #[cfg(not(feature = "burn-flex"))]
         assert!(err.to_string().contains(super::STATUS));
     }
 
@@ -3212,10 +3312,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn owned_checkpoint_tensor_converts_to_burn_ndarray_tensor() {
-        let device = burn::tensor::Device::ndarray();
+    fn owned_checkpoint_tensor_converts_to_burn_flex_tensor() {
+        let device = burn::tensor::Device::flex();
         let tensor = OwnedCheckpointTensor {
             name: "test.weight".to_string(),
             source_name: "test.weight".to_string(),
@@ -3230,10 +3330,10 @@ mod tests {
         assert_eq!(data.try_into_vec::<f32>().unwrap(), tensor.data);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn owned_checkpoint_tensor_rejects_wrong_burn_rank() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let tensor = OwnedCheckpointTensor {
             name: "test.weight".to_string(),
             source_name: "test.weight".to_string(),
@@ -3245,10 +3345,10 @@ mod tests {
         assert!(err.to_string().contains("expected rank 4"));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn checkpoint_linear_weight_transposes_for_burn_layout() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let tensor = OwnedCheckpointTensor {
             name: "linear.weight".to_string(),
             source_name: "linear.weight".to_string(),
@@ -3266,10 +3366,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_block_mlp_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_block_mlp_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let weights = fake_block_mlp_weights(0, 2, 4);
 
         let mlp = super::load_burn_block_mlp_tensors(&weights, 0, &device).unwrap();
@@ -3282,10 +3382,10 @@ mod tests {
         assert_eq!(mlp.lin2_bias.into_data().shape.as_slice(), &[2]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_block_attention_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_block_attention_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let weights = fake_block_attention_weights(0, 4, 2);
 
         let attn = super::load_burn_block_attention_tensors(&weights, 0, 2, &device).unwrap();
@@ -3300,10 +3400,10 @@ mod tests {
         assert_eq!(attn.rel_pos_w.into_data().shape.as_slice(), &[3, 2]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_head_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_head_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig::default();
         let weights = fake_head_weights(&config);
 
@@ -3328,10 +3428,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_patch_embed_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_patch_embed_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig::default();
         let weights = fake_patch_embed_weights(&config);
 
@@ -3356,10 +3456,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_neck_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_neck_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig::default();
         let weights = fake_neck_weights(&config);
 
@@ -3379,10 +3479,10 @@ mod tests {
         assert_eq!(neck.ln2_bias.into_data().shape.as_slice(), &[256]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_head_forward_matches_cp_sam_output_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig::default();
         let weights = fake_head_weights(&config);
         let head = super::load_burn_head_tensors(&weights, &device).unwrap();
@@ -3396,10 +3496,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_patch_embed_forward_matches_cp_sam_pre_block_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig {
             backbone: crate::network::Backbone::VitB,
             bsize: 32,
@@ -3428,10 +3528,10 @@ mod tests {
             .all(|value| (*value - 1.5).abs() < f32::EPSILON));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_neck_forward_matches_cp_sam_encoded_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig {
             backbone: crate::network::Backbone::VitB,
             bsize: 32,
@@ -3454,10 +3554,10 @@ mod tests {
             .all(|value| (*value - 3.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn staged_image_encoder_weights_convert_to_burn_ndarray_tensors() {
-        let device = burn::tensor::Device::ndarray();
+    fn staged_image_encoder_weights_convert_to_burn_flex_tensors() {
+        let device = burn::tensor::Device::flex();
         let config = TransformerConfig {
             backbone: crate::network::Backbone::VitB,
             bsize: 16,
@@ -3474,10 +3574,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_image_encoder_forward_runs_patch_block_and_neck_flow() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let patch_embed = super::BurnPatchEmbedTensors {
             proj_weight: burn::tensor::Tensor::<4>::zeros([2, 3, 2, 2], &device),
             proj_bias: burn::tensor::Tensor::<1>::zeros([2], &device),
@@ -3514,9 +3614,9 @@ mod tests {
             .all(|value| (*value - 3.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
-    fn burn_cpsam_model_forward_tiles_runs_ndarray_prototype_path() {
+    fn burn_cpsam_model_forward_tiles_runs_flex_prototype_path() {
         let config = TransformerConfig {
             backbone: crate::network::Backbone::VitB,
             bsize: 16,
@@ -3534,7 +3634,7 @@ mod tests {
 
         let output = model.forward_tiles(&tiles, Some(&mut timing)).unwrap();
         let first_cache_ptr = {
-            let guard = model.ndarray_tensors.lock().unwrap();
+            let guard = model.flex_tensors.lock().unwrap();
             guard.as_ref().unwrap() as *const _
         };
 
@@ -3550,7 +3650,7 @@ mod tests {
 
         let output = model.forward_tiles(&tiles, Some(&mut timing)).unwrap();
         let second_cache_ptr = {
-            let guard = model.ndarray_tensors.lock().unwrap();
+            let guard = model.flex_tensors.lock().unwrap();
             guard.as_ref().unwrap() as *const _
         };
         assert_eq!(
@@ -3561,7 +3661,7 @@ mod tests {
         assert_eq!(timing.tile_batches, 2);
     }
 
-    #[cfg(all(feature = "burn-cuda", not(feature = "burn-ndarray")))]
+    #[cfg(all(feature = "burn-cuda", not(feature = "burn-flex")))]
     #[test]
     fn burn_cpsam_model_forward_tiles_runs_cuda_smoke_when_enabled() {
         if std::env::var_os("CELLPOSE_BURN_CUDA_SMOKE").is_none() {
@@ -3595,10 +3695,10 @@ mod tests {
         assert!(timing.forward_s > 0.0);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_block_mlp_forward_matches_residual_shape() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = fake_block_mlp_weights(0, 2, 4);
         let mlp = super::load_burn_block_mlp_tensors(&weights, 0, &device).unwrap();
         let input = burn::tensor::Tensor::<4>::ones([1, 2, 3, 2], &device);
@@ -3614,10 +3714,10 @@ mod tests {
             .all(|value| (*value - 3.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_attention_projection_matches_qkv_shape_contract() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = fake_block_attention_weights(0, 4, 2);
         let attn = super::load_burn_block_attention_tensors(&weights, 0, 2, &device).unwrap();
         let input = burn::tensor::Tensor::<4>::ones([2, 3, 5, 4], &device);
@@ -3632,10 +3732,10 @@ mod tests {
         assert_eq!(v.dims(), [4, 15, 2]);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_attention_no_rel_pos_matmul_and_projection_shapes() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = fake_block_attention_weights(0, 4, 2);
         let attn = super::load_burn_block_attention_tensors(&weights, 0, 2, &device).unwrap();
         let q = burn::tensor::Tensor::<3>::zeros([2, 6, 2], &device);
@@ -3655,10 +3755,10 @@ mod tests {
             .all(|value| (*value - 4.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_attention_forward_no_rel_pos_matches_shape_and_projection_bias() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = fake_block_attention_weights(0, 4, 2);
         let attn = super::load_burn_block_attention_tensors(&weights, 0, 2, &device).unwrap();
         let input = burn::tensor::Tensor::<4>::ones([1, 2, 3, 4], &device);
@@ -3674,10 +3774,10 @@ mod tests {
             .all(|value| (*value - 4.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_attention_add_decomposed_rel_pos_matches_sam_layout() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let mut weights = fake_block_attention_weights(0, 1, 1);
         weights
             .tensors
@@ -3709,10 +3809,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_block_no_rel_pos_forward_matches_global_residual_path() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = merge_fake_weights(
             fake_block_attention_weights(0, 4, 2),
             fake_block_mlp_weights(0, 4, 8),
@@ -3731,10 +3831,10 @@ mod tests {
             .all(|value| (*value - 7.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_block_no_rel_pos_forward_matches_window_residual_path() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = merge_fake_weights(
             fake_block_attention_weights(0, 4, 2),
             fake_block_mlp_weights(0, 4, 8),
@@ -3753,10 +3853,10 @@ mod tests {
             .all(|value| (*value - 7.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_block_forward_with_rel_pos_matches_residual_path() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let weights = merge_fake_weights(
             fake_block_attention_weights(0, 4, 2),
             fake_block_mlp_weights(0, 4, 8),
@@ -3775,10 +3875,10 @@ mod tests {
             .all(|value| (*value - 7.0).abs() < 1e-6));
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_window_partition_unpartition_round_trips_without_padding() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let values = (0..16).map(|value| value as f32).collect::<Vec<_>>();
         let tensor = burn::tensor::Tensor::<4>::from_data(
             burn::tensor::TensorData::new(values.clone(), vec![1, 4, 4, 1]),
@@ -3801,10 +3901,10 @@ mod tests {
         assert_eq!(restored.into_data().try_into_vec::<f32>().unwrap(), values);
     }
 
-    #[cfg(feature = "burn-ndarray")]
+    #[cfg(feature = "burn-flex")]
     #[test]
     fn burn_window_partition_unpartition_crops_padding() {
-        let device = burn::tensor::Device::ndarray();
+        let device = burn::tensor::Device::flex();
         let values = (0..15).map(|value| value as f32).collect::<Vec<_>>();
         let tensor = burn::tensor::Tensor::<4>::from_data(
             burn::tensor::TensorData::new(values.clone(), vec![1, 3, 5, 1]),

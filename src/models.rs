@@ -338,11 +338,11 @@ impl CellposeNetwork {
                 {
                     "BurnCuda(default)".to_string()
                 }
-                #[cfg(all(feature = "burn-ndarray", not(feature = "burn-cuda")))]
+                #[cfg(all(feature = "burn-flex", not(feature = "burn-cuda")))]
                 {
-                    "BurnNdArray(Cpu)".to_string()
+                    "BurnFlex(Cpu)".to_string()
                 }
-                #[cfg(not(any(feature = "burn-ndarray", feature = "burn-cuda")))]
+                #[cfg(not(any(feature = "burn-flex", feature = "burn-cuda")))]
                 {
                     "Burn(unsupported-forward)".to_string()
                 }

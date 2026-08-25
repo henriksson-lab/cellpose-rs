@@ -44,12 +44,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--markdown", type=Path, default=Path("benchmark-results/matrix/README-benchmark.md"))
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--pythonpath", type=Path, default=Path("orig-cellpose"))
+    parser.add_argument("--cargo", default=os.environ.get("CARGO", "cargo +1.98.0"))
     parser.add_argument("--cargo-target-dir", default=os.environ.get("CARGO_TARGET_DIR"))
+    parser.add_argument("--python-cache-dir", type=Path, default=Path(".tmp/benchmark-python"))
     parser.add_argument("--cuda-root", default=os.environ.get("CUDA_ROOT", "/usr/local/cuda-12.8"))
     parser.add_argument("--cuda-compute-cap", default=os.environ.get("CUDA_COMPUTE_CAP", "75"))
     parser.add_argument("--rust-cpu-features", default="")
     parser.add_argument("--rust-cuda-features", default="cuda")
-    parser.add_argument("--rust-burn-cpu-features", default="burn-ndarray")
+    parser.add_argument("--rust-burn-cpu-features", default="burn-flex")
     parser.add_argument("--rust-burn-cuda-features", default="burn-cuda,cuda")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--flows-only", action="store_true")
@@ -166,7 +168,7 @@ def run_rust(args: argparse.Namespace, model: str, device: str, repo: Path) -> d
         }
     output = result_path(args, "rust", model, device)
     config = rust_config(model, device, args)
-    command = ["cargo", "run", "--release"]
+    command = [*shlex.split(args.cargo), "run", "--release"]
     if config.features:
         command += ["--features", config.features]
     command += [
@@ -255,6 +257,15 @@ def run_python(args: argparse.Namespace, model: str, device: str, repo: Path) ->
         command += ["--mask-output-dir", str(mask_dir(args, "python", model, device))]
 
     env = os.environ.copy()
+    cache_dir = args.python_cache_dir
+    matplotlib_dir = cache_dir / "matplotlib"
+    xdg_cache_dir = cache_dir / "xdg-cache"
+    torch_dir = cache_dir / "torch"
+    for path in (matplotlib_dir, xdg_cache_dir, torch_dir):
+        path.mkdir(parents=True, exist_ok=True)
+    env.setdefault("MPLCONFIGDIR", str(matplotlib_dir))
+    env.setdefault("XDG_CACHE_HOME", str(xdg_cache_dir))
+    env.setdefault("TORCH_HOME", str(torch_dir))
     if args.pythonpath:
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
