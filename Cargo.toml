@@ -47,9 +47,8 @@ candle-nn = { git = "https://github.com/mahogny/candle.git", branch = "stardist-
 candle-transformers = { git = "https://github.com/mahogny/candle.git", branch = "stardist-integration" }
 
 # Optional neural network backend prototype (Burn)
-burn = { git = "https://github.com/mahogny/burn", version = "=0.22.0-pre.2", default-features = false, features = ["std", "extension"], optional = true }
-burn-cuda = { git = "https://github.com/mahogny/burn", version = "=0.22.0-pre.2", optional = true }
-cudarc = { version = "0.19.9", default-features = false, features = ["cuda-12080"], optional = true }
+burn = { git = "https://github.com/mahogny/burn.git", branch = "main", version = "=0.22.0-pre.2", default-features = false, features = ["std", "extension"], optional = true }
+burn-cuda = { git = "https://github.com/mahogny/burn.git", branch = "main", version = "=0.22.0-pre.2", optional = true }
 
 # HTTP for model download
 reqwest = { version = "0.12", features = ["blocking"] }
@@ -69,7 +68,7 @@ cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
 burn = ["dep:burn"]
-burn-cuda = ["burn", "burn/cuda", "dep:burn-cuda", "dep:cudarc"]
+burn-cuda = ["burn", "burn/cuda", "dep:burn-cuda"]
 burn-flex = ["burn", "burn/flex"]
 burn-flex-x86-v4 = ["burn-flex", "burn/x86-v4"]
 burn-flex-x86-v4-rayon = ["burn-flex-x86-v4", "burn/rayon"]
