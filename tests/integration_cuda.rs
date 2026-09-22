@@ -94,3 +94,26 @@ fn cuda_img00_matches_python_cell_count_and_dtype_policy() {
         "batched Candle forward should not concatenate per-sample predictions"
     );
 }
+
+#[test]
+fn cuda_masks_only_matches_full_eval() {
+    if let Some(reason) = skip_reason() {
+        eprintln!("Skipping CUDA integration test: {reason}");
+        return;
+    }
+
+    let model = CellposeModel::new_with_dtype(&model_path(), Device::Cuda(0), None, true)
+        .expect("CUDA model should load when CELLPOSE_RS_CUDA_TESTS=1");
+    let img = io::imread(&demo_image("img00.png")).expect("read img00.png");
+    let params = EvalParams {
+        diameter: Some(30.0),
+        batch_size: 8,
+        ..Default::default()
+    };
+
+    let full = model.eval(&img, &params).expect("full CUDA evaluation");
+    let masks = model
+        .eval_masks(&img, &params)
+        .expect("masks-only CUDA evaluation");
+    assert_eq!(masks, full.masks);
+}

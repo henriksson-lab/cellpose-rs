@@ -20,7 +20,7 @@ pub use error::{CellposeError, Result};
 pub use models::{
     as_python_eval_batch, cache_cpsam_model_path, cache_model_path, get_user_models,
     model_list_path, model_path, CellposeModel, CellposeModelOptions, EvalOutput, EvalParams,
-    InferenceBackend, PythonEvalBatch, PythonEvalFlow, PythonEvalFlows,
+    EvalTiming, InferenceBackend, PythonEvalBatch, PythonEvalFlow, PythonEvalFlows,
 };
 pub use network::{
     Backbone, CPnetBioImageIO, CpnetBioImageIo, ModelFamily, Transformer, TransformerConfig,

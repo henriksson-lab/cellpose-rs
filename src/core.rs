@@ -54,16 +54,25 @@ pub trait InferenceNetwork {
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput>;
-}
 
-impl InferenceNetwork for Transformer {
-    fn output_channels(&self) -> usize {
-        self.config.nout
-    }
-
-    fn forward_tiles(
+    /// Run one batch and return predictions without requiring style vectors.
+    ///
+    /// Backends may override this to avoid transferring styles from an
+    /// accelerator. The default preserves compatibility for other backends.
+    fn forward_tile_predictions(
         &self,
         tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<Array4<f32>> {
+        Ok(self.forward_tiles(tiles, timing)?.predictions)
+    }
+}
+
+impl Transformer {
+    fn forward_tiles_select(
+        &self,
+        tiles: &Array4<f32>,
+        collect_styles: bool,
         mut timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
         let (batch_n, nchan, tile_h, tile_w) = tiles.dim();
@@ -121,25 +130,52 @@ impl InferenceNetwork for Transformer {
             t.pred_download_s += t0.elapsed().as_secs_f64();
         }
 
-        let t0 = Instant::now();
-        let (style_b, style_dim) = style
-            .dims2()
-            .map_err(|e| CellposeError::Model(e.to_string()))?;
-        let style_data: Vec<f32> = style
-            .flatten_all()
-            .map_err(|e| CellposeError::Model(e.to_string()))?
-            .to_vec1()
-            .map_err(|e| CellposeError::Model(e.to_string()))?;
-        let styles = Array2::from_shape_vec((style_b, style_dim), style_data)
-            .map_err(|e| CellposeError::Shape(e.to_string()))?;
-        if let Some(t) = timing.as_deref_mut() {
-            t.style_download_s += t0.elapsed().as_secs_f64();
-        }
+        let styles = if collect_styles {
+            let t0 = Instant::now();
+            let (style_b, style_dim) = style
+                .dims2()
+                .map_err(|e| CellposeError::Model(e.to_string()))?;
+            let style_data: Vec<f32> = style
+                .flatten_all()
+                .map_err(|e| CellposeError::Model(e.to_string()))?
+                .to_vec1()
+                .map_err(|e| CellposeError::Model(e.to_string()))?;
+            let styles = Array2::from_shape_vec((style_b, style_dim), style_data)
+                .map_err(|e| CellposeError::Shape(e.to_string()))?;
+            if let Some(t) = timing.as_deref_mut() {
+                t.style_download_s += t0.elapsed().as_secs_f64();
+            }
+            styles
+        } else {
+            Array2::zeros((batch_n, 0))
+        };
 
         Ok(InferenceBatchOutput {
             predictions,
             styles,
         })
+    }
+}
+
+impl InferenceNetwork for Transformer {
+    fn output_channels(&self) -> usize {
+        self.config.nout
+    }
+
+    fn forward_tiles(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<InferenceBatchOutput> {
+        self.forward_tiles_select(tiles, true, timing)
+    }
+
+    fn forward_tile_predictions(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<Array4<f32>> {
+        Ok(self.forward_tiles_select(tiles, false, timing)?.predictions)
     }
 }
 
@@ -426,7 +462,39 @@ pub fn run_net_with_progress_and_timing(
         bsize,
         progress,
         timing,
+        true,
     )
+}
+
+/// Run the network without downloading or accumulating style vectors.
+pub fn run_net_predictions_with_resize_progress_and_timing(
+    net: &impl InferenceNetwork,
+    imgi: &Array4<f32>,
+    batch_size: usize,
+    augment: bool,
+    tile_overlap: f64,
+    bsize: usize,
+    rsz: Option<[f32; 2]>,
+    progress: Option<&ProgressFn>,
+    mut timing: Option<&mut RunNetTiming>,
+) -> Result<Array4<f32>> {
+    let t0 = Instant::now();
+    let imgi = resize_run_net_input(imgi, rsz);
+    if let Some(t) = timing.as_deref_mut() {
+        t.resize_s += t0.elapsed().as_secs_f64();
+    }
+    let (predictions, _) = run_net_impl(
+        net,
+        &imgi,
+        batch_size,
+        augment,
+        tile_overlap,
+        bsize,
+        progress,
+        timing,
+        false,
+    )?;
+    Ok(predictions)
 }
 
 /// Like `run_net`, but with an optional progress callback.
@@ -449,6 +517,7 @@ pub fn run_net_with_progress(
         bsize,
         progress,
         None,
+        true,
     )
 }
 
@@ -461,6 +530,7 @@ fn run_net_impl<N: InferenceNetwork + ?Sized>(
     bsize: usize,
     progress: Option<&ProgressFn>,
     mut timing: Option<&mut RunNetTiming>,
+    collect_styles: bool,
 ) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
     let total_start = Instant::now();
     let (lz, ly, lx, nchan) = imgi.dim();
@@ -567,7 +637,15 @@ fn run_net_impl<N: InferenceNetwork + ?Sized>(
                 t.prepare_tiles_s += t0.elapsed().as_secs_f64();
             }
 
-            let batch_output = net.forward_tiles(&batch_tiles, timing.as_deref_mut())?;
+            let batch_output = if collect_styles {
+                net.forward_tiles(&batch_tiles, timing.as_deref_mut())?
+            } else {
+                InferenceBatchOutput {
+                    predictions: net
+                        .forward_tile_predictions(&batch_tiles, timing.as_deref_mut())?,
+                    styles: Array2::zeros((batch_n, 0)),
+                }
+            };
             let pred_shape = batch_output.predictions.dim();
             let expected_pred_shape = if needs_pad {
                 (batch_n, nout, pad_h, pad_w)
@@ -580,13 +658,15 @@ fn run_net_impl<N: InferenceNetwork + ?Sized>(
                     pred_shape, expected_pred_shape
                 )));
             }
-            let style_shape = batch_output.styles.dim();
-            if style_shape != (batch_n, 256) {
-                return Err(CellposeError::Shape(format!(
-                    "backend returned style shape {:?}, expected {:?}",
-                    style_shape,
-                    (batch_n, 256)
-                )));
+            if collect_styles {
+                let style_shape = batch_output.styles.dim();
+                if style_shape != (batch_n, 256) {
+                    return Err(CellposeError::Shape(format!(
+                        "backend returned style shape {:?}, expected {:?}",
+                        style_shape,
+                        (batch_n, 256)
+                    )));
+                }
             }
 
             if needs_pad {
@@ -603,9 +683,11 @@ fn run_net_impl<N: InferenceNetwork + ?Sized>(
                     .assign(&batch_output.predictions);
             }
 
-            batch_style
-                .slice_mut(s![batch_start..batch_end, ..])
-                .assign(&batch_output.styles);
+            if collect_styles {
+                batch_style
+                    .slice_mut(s![batch_start..batch_end, ..])
+                    .assign(&batch_output.styles);
+            }
 
             tiles_done += batch_n;
             if let Some(cb) = &progress {
@@ -828,8 +910,9 @@ fn run_3d_plane_output_channels(nout: usize) -> Result<(usize, usize, usize)> {
 mod tests {
     use super::{
         assign_device, parse_compute_capability, resize_run_net_input,
-        run_3d_plane_output_channels, run_net_images_per_iteration, run_net_impl, use_gpu, Device,
-        InferenceBatchOutput, InferenceNetwork, RunNetTiming,
+        run_3d_plane_output_channels, run_net_images_per_iteration, run_net_impl,
+        run_net_predictions_with_resize_progress_and_timing, use_gpu, Device, InferenceBatchOutput,
+        InferenceNetwork, RunNetTiming,
     };
     use crate::error::Result;
     use ndarray::{Array2, Array4};
@@ -875,6 +958,19 @@ mod tests {
                 predictions: Array4::<f32>::zeros((batch, self.nout, tile_h, tile_w)),
                 styles,
             })
+        }
+
+        fn forward_tile_predictions(
+            &self,
+            tiles: &Array4<f32>,
+            timing: Option<&mut RunNetTiming>,
+        ) -> Result<Array4<f32>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let (batch, _channels, tile_h, tile_w) = tiles.dim();
+            if let Some(t) = timing {
+                t.tile_batches += 1;
+            }
+            Ok(Array4::<f32>::zeros((batch, self.nout, tile_h, tile_w)))
         }
     }
 
@@ -939,13 +1035,40 @@ mod tests {
         let backend = FakeBackend::new(3);
         let mut timing = RunNetTiming::default();
 
-        let (yf, styles) =
-            run_net_impl(&backend, &img, 4, false, 0.1, 16, None, Some(&mut timing)).unwrap();
+        let (yf, styles) = run_net_impl(
+            &backend,
+            &img,
+            4,
+            false,
+            0.1,
+            16,
+            None,
+            Some(&mut timing),
+            true,
+        )
+        .unwrap();
 
         assert_eq!(yf.dim(), (1, 8, 8, 3));
         assert_eq!(styles.dim(), (1, 256));
         assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
         assert_eq!(timing.tile_batches, 1);
+    }
+
+    #[test]
+    fn predictions_only_does_not_require_styles() {
+        let img = Array4::<f32>::zeros((1, 8, 8, 3));
+        let backend = FakeBackend {
+            bad_style_shape: true,
+            ..FakeBackend::new(3)
+        };
+
+        let predictions = run_net_predictions_with_resize_progress_and_timing(
+            &backend, &img, 4, false, 0.1, 16, None, None, None,
+        )
+        .unwrap();
+
+        assert_eq!(predictions.dim(), (1, 8, 8, 3));
+        assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -956,7 +1079,7 @@ mod tests {
             ..FakeBackend::new(3)
         };
 
-        let err = run_net_impl(&backend, &img, 4, false, 0.1, 16, None, None).unwrap_err();
+        let err = run_net_impl(&backend, &img, 4, false, 0.1, 16, None, None, true).unwrap_err();
         assert!(err.to_string().contains("backend returned style shape"));
     }
 }

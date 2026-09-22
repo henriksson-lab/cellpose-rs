@@ -395,6 +395,20 @@ impl InferenceNetwork for CellposeNetwork {
             Self::BurnDino(net) => net.forward_tiles(tiles, timing),
         }
     }
+
+    fn forward_tile_predictions(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<Array4<f32>> {
+        match self {
+            Self::Candle(net) => net.forward_tile_predictions(tiles, timing),
+            #[cfg(feature = "burn")]
+            Self::Burn(net) => net.forward_tile_predictions(tiles, timing),
+            #[cfg(feature = "burn")]
+            Self::BurnDino(net) => net.forward_tile_predictions(tiles, timing),
+        }
+    }
 }
 
 /// Main Cellpose model for cell/nucleus segmentation.
@@ -605,12 +619,41 @@ impl CellposeModel {
         self.eval_with_timing(img, params, None)
     }
 
+    /// Evaluate an image and return only the instance masks.
+    ///
+    /// The 2-D path avoids style downloads and flow visualization, which are
+    /// unused by segmentation-only callers. Other evaluation modes retain the
+    /// full compatibility path and discard its auxiliary output.
+    pub fn eval_masks(&self, img: &ArrayD<f32>, params: &EvalParams) -> Result<ArrayD<i32>> {
+        self.eval_masks_with_timing(img, params, None)
+    }
+
+    /// Like [`Self::eval_masks`], with optional 2-D stage timings.
+    pub fn eval_masks_with_timing(
+        &self,
+        img: &ArrayD<f32>,
+        params: &EvalParams,
+        timing: Option<&mut EvalTiming>,
+    ) -> Result<ArrayD<i32>> {
+        Ok(self.eval_impl(img, params, timing, true)?.masks)
+    }
+
     /// Like `eval`, with optional 2D stage timing for backend profiling.
     pub fn eval_with_timing(
         &self,
         img: &ArrayD<f32>,
         params: &EvalParams,
+        timing: Option<&mut EvalTiming>,
+    ) -> Result<EvalOutput> {
+        self.eval_impl(img, params, timing, false)
+    }
+
+    fn eval_impl(
+        &self,
+        img: &ArrayD<f32>,
+        params: &EvalParams,
         mut timing: Option<&mut EvalTiming>,
+        masks_only: bool,
     ) -> Result<EvalOutput> {
         let total_start = Instant::now();
         match eval_mode(params) {
@@ -665,17 +708,32 @@ impl CellposeModel {
             None
         };
         let t0 = Instant::now();
-        let (yf, styles) = core::run_net_with_resize_progress_and_timing(
-            &self.net,
-            &img_stack,
-            params.batch_size,
-            params.augment,
-            params.tile_overlap,
-            effective_bsize(params, self.model_family),
-            rsz,
-            params.progress.as_ref(),
-            timing.as_deref_mut().map(|t| &mut t.run_net),
-        )?;
+        let (yf, styles) = if masks_only {
+            let yf = core::run_net_predictions_with_resize_progress_and_timing(
+                &self.net,
+                &img_stack,
+                params.batch_size,
+                params.augment,
+                params.tile_overlap,
+                effective_bsize(params, self.model_family),
+                rsz,
+                params.progress.as_ref(),
+                timing.as_deref_mut().map(|t| &mut t.run_net),
+            )?;
+            (yf, Array2::zeros((0, 0)))
+        } else {
+            core::run_net_with_resize_progress_and_timing(
+                &self.net,
+                &img_stack,
+                params.batch_size,
+                params.augment,
+                params.tile_overlap,
+                effective_bsize(params, self.model_family),
+                rsz,
+                params.progress.as_ref(),
+                timing.as_deref_mut().map(|t| &mut t.run_net),
+            )?
+        };
         if let Some(t) = timing.as_deref_mut() {
             t.run_net_s += t0.elapsed().as_secs_f64();
         }
@@ -772,7 +830,11 @@ impl CellposeModel {
             (dp, cellprob)
         };
         let t0 = Instant::now();
-        let flow_rgb = plot::dx_to_circ(&flows);
+        let flow_rgb = if masks_only {
+            Array3::<u8>::zeros((0, 0, 0))
+        } else {
+            plot::dx_to_circ(&flows)
+        };
         if let Some(t) = timing.as_deref_mut() {
             t.flow_rgb_s += t0.elapsed().as_secs_f64();
             t.total_s += total_start.elapsed().as_secs_f64();
@@ -780,10 +842,22 @@ impl CellposeModel {
 
         Ok(EvalOutput {
             masks,
-            flows: flows.into_dyn(),
+            flows: if masks_only {
+                ArrayD::zeros(IxDyn(&[0]))
+            } else {
+                flows.into_dyn()
+            },
             flow_rgb: flow_rgb.into_dyn(),
-            cellprob: cellprob_return.into_dyn(),
-            styles: squeeze_styles(styles),
+            cellprob: if masks_only {
+                ArrayD::zeros(IxDyn(&[0]))
+            } else {
+                cellprob_return.into_dyn()
+            },
+            styles: if masks_only {
+                ArrayD::zeros(IxDyn(&[0]))
+            } else {
+                squeeze_styles(styles)
+            },
         })
     }
 
