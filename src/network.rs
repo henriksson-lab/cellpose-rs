@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::time::Instant;
 
-use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::{Module, VarBuilder};
+use candle_core::{DType, Device, Result, Shape, Tensor};
+use candle_nn::var_builder::SimpleBackend;
+use candle_nn::{Init, Module, VarBuilder};
 use candle_transformers::models::segment_anything::image_encoder::{
     ImageEncoderViT, ImageEncoderViTTiming,
 };
@@ -654,6 +655,13 @@ pub fn load_model_with_dtype(
     };
 
     let vb = normalize_cellpose_weight_names(vb)?;
+    // PTH already prepares relative-position tables. Preserve lazy mmap reads
+    // for other safetensors weights while applying the same preparation here.
+    let vb = if matches!(ext.as_str(), "" | "pth" | "pt") {
+        vb
+    } else {
+        var_builder_with_prepared_rel_pos(vb, config)
+    };
     validate_cp_sam_weight_manifest(&vb, config)?;
 
     let vb = if execution_dtype != DType::F32 {
@@ -1006,29 +1014,119 @@ fn var_builder_from_pth_contiguous(
     Ok(VarBuilder::from_tensors(tensors, dtype, device))
 }
 
+fn is_rel_pos(name: &str) -> bool {
+    matches!(name.rsplit('.').next(), Some("rel_pos_h" | "rel_pos_w"))
+}
+
+/// Overlay only the tiny positional tables; all other tensors keep the original
+/// mmap-backed lazy retrieval. Prefix normalization precedes this wrapper.
+struct PreparedRelPosBackend<'a> {
+    base: VarBuilder<'a>,
+    config: TransformerConfig,
+}
+impl SimpleBackend for PreparedRelPosBackend<'_> {
+    fn get(
+        &self,
+        shape: Shape,
+        name: &str,
+        hints: Init,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Tensor> {
+        if !is_rel_pos(name) {
+            return self
+                .base
+                .clone()
+                .set_device(device.clone())
+                .get_with_hints_dtype(shape, name, hints, dtype);
+        }
+        let tensor = self.get_unchecked(name, dtype, device)?;
+        if tensor.shape() != &shape {
+            candle_core::bail!(
+                "shape mismatch for prepared {name}: expected {shape:?}, got {:?}",
+                tensor.shape()
+            );
+        }
+        Ok(tensor)
+    }
+    fn get_unchecked(&self, name: &str, dtype: DType, device: &Device) -> Result<Tensor> {
+        if !is_rel_pos(name) {
+            return self
+                .base
+                .clone()
+                .set_device(device.clone())
+                .get_unchecked_dtype(name, dtype);
+        }
+        let tensor = self
+            .base
+            .clone()
+            .set_device(Device::Cpu)
+            .get_unchecked_dtype(name, DType::F32)?;
+        maybe_interpolate_rel_pos(name, tensor, &self.config)?
+            .to_dtype(dtype)?
+            .to_device(device)
+    }
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.base.contains_tensor(name)
+    }
+}
+fn var_builder_with_prepared_rel_pos<'a>(
+    base: VarBuilder<'a>,
+    config: &TransformerConfig,
+) -> VarBuilder<'a> {
+    let dtype = base.dtype();
+    let device = base.device().clone();
+    VarBuilder::from_backend(
+        Box::new(PreparedRelPosBackend {
+            base,
+            config: config.clone(),
+        }),
+        dtype,
+        device,
+    )
+}
+
 fn maybe_interpolate_rel_pos(
     name: &str,
     tensor: Tensor,
     config: &TransformerConfig,
 ) -> Result<Tensor> {
-    if !(name.contains("rel_pos_h") || name.contains("rel_pos_w")) {
+    if !is_rel_pos(name) {
         return Ok(tensor);
     }
     let dims = tensor.dims();
-    if dims.len() != 2 {
-        return Ok(tensor);
+    let width = config.backbone.embed_dim() / config.backbone.num_heads();
+    if dims.len() != 2 || dims[0] == 0 || dims[1] != width {
+        candle_core::bail!("invalid relative-position table {name}: expected [positive_length, {width}], got {dims:?}");
     }
-    let target = 2 * (config.bsize / config.ps) - 1;
+    if config.ps == 0 || config.bsize == 0 || config.bsize % config.ps != 0 {
+        candle_core::bail!(
+            "relative-position preparation needs positive bsize divisible by positive patch size"
+        );
+    }
+    let target = (config.bsize / config.ps)
+        .checked_mul(2)
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| candle_core::Error::msg("relative-position target length overflow"))?;
+    let dtype = tensor.dtype();
+    if !matches!(dtype, DType::F16 | DType::BF16 | DType::F32 | DType::F64) {
+        candle_core::bail!("relative-position table {name} must be floating point");
+    }
     if dims[0] == target {
         return Ok(tensor);
     }
-
-    let src = tensor.to_vec2::<f32>()?;
+    let device = tensor.device().clone();
+    let src = tensor
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .to_vec2::<f32>()?;
     let old = dims[0];
-    let width = dims[1];
-    let mut out = vec![0.0f32; target * width];
+    let len = target
+        .checked_mul(width)
+        .ok_or_else(|| candle_core::Error::msg("relative-position table size overflow"))?;
+    let mut out = vec![0.0f32; len];
+    // Same half-pixel, align_corners=false rule as the existing PTH path.
     let scale = old as f32 / target as f32;
-
     for y in 0..target {
         let src_y = ((y as f32 + 0.5) * scale - 0.5).clamp(0.0, (old - 1) as f32);
         let y0 = src_y.floor() as usize;
@@ -1038,8 +1136,9 @@ fn maybe_interpolate_rel_pos(
             out[y * width + x] = src[y0][x] * (1.0 - fy) + src[y1][x] * fy;
         }
     }
-
-    Tensor::from_vec(out, (target, width), &Device::Cpu)
+    Tensor::from_vec(out, (target, width), &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(&device)
 }
 
 fn read_strided_f32_tensor(
@@ -1640,5 +1739,181 @@ mod tests {
 
         assert_eq!(requested, DType::BF16);
         assert_eq!(executed, DType::F32);
+    }
+    fn rel_pos_input(old: usize) -> Tensor {
+        let data: Vec<f32> = (0..old)
+            .flat_map(|y| (0..64).map(move |x| ((y * 7 + x * 3) % 29) as f32 / 13. - 0.7))
+            .collect();
+        Tensor::from_vec(data, (old, 64), &Device::Cpu).unwrap()
+    }
+    #[test]
+    fn safetensors_rel_pos_matches_pytorch_half_pixel_fixtures() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/rel_pos_pytorch.json")).unwrap();
+        let cfg = TransformerConfig::default();
+        for case in fixture["cases"].as_array().unwrap() {
+            let old = case["old"].as_u64().unwrap() as usize;
+            let data = maybe_interpolate_rel_pos(
+                "encoder.blocks.0.attn.rel_pos_h",
+                rel_pos_input(old),
+                &cfg,
+            )
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+            let mut max_error = 0f64;
+            for (y, row) in case["expected"].as_array().unwrap().iter().enumerate() {
+                for (j, x) in case["channels"].as_array().unwrap().iter().enumerate() {
+                    let error = (data[y][x.as_u64().unwrap() as usize] as f64
+                        - row[j].as_f64().unwrap())
+                    .abs();
+                    max_error = max_error.max(error);
+                }
+            }
+            eprintln!("PyTorch {old}->63 maximum error {max_error}");
+            assert!(max_error <= 2e-5, "PyTorch fixture mismatch: {max_error}");
+        }
+    }
+    #[test]
+    fn safetensors_rel_pos_mmap_prefix_shape_and_dtype() {
+        let path = std::env::temp_dir().join(format!(
+            "cellpose-rel-pos-{}.safetensors",
+            std::process::id()
+        ));
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "module.W2",
+            Tensor::zeros((1,), DType::F32, &Device::Cpu).unwrap(),
+        );
+        tensors.insert("module.encoder.blocks.0.attn.rel_pos_h", rel_pos_input(27));
+        tensors.insert("module.encoder.blocks.0.attn.rel_pos_w", rel_pos_input(127));
+        tensors.insert(
+            "module.ordinary",
+            Tensor::from_vec(vec![3f32, 5., 7.], (3,), &Device::Cpu).unwrap(),
+        );
+        candle_core::safetensors::save(&tensors, &path).unwrap();
+        let base = unsafe {
+            VarBuilder::from_mmaped_safetensors(&[&path], DType::F32, &Device::Cpu).unwrap()
+        };
+        let base = normalize_cellpose_weight_names(base).unwrap();
+        let vb = var_builder_with_prepared_rel_pos(base, &TransformerConfig::default());
+        assert!(vb.contains_tensor("W2"));
+        for suffix in ["h", "w"] {
+            let name = format!("encoder.blocks.0.attn.rel_pos_{suffix}");
+            let prepared = vb.get((63, 64), &name).unwrap();
+            assert_eq!(prepared.dims(), [63, 64]);
+            assert_eq!(prepared.dtype(), DType::F32);
+            assert!(matches!(prepared.device(), Device::Cpu));
+            let half = vb.to_dtype(DType::F16).get((63, 64), &name).unwrap();
+            assert_eq!(half.dtype(), DType::F16);
+            assert!(vb.get((62, 64), &name).is_err());
+        }
+        assert_eq!(
+            vb.get((3,), "ordinary").unwrap().to_vec1::<f32>().unwrap(),
+            [3., 5., 7.]
+        );
+        assert!(vb.get((2,), "ordinary").is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn safetensors_rel_pos_same_size_and_malformed_shapes() {
+        let cfg = TransformerConfig::default();
+        let source = rel_pos_input(63);
+        let expected = source.to_vec2::<f32>().unwrap();
+        let actual =
+            maybe_interpolate_rel_pos("module.encoder.blocks.0.attn.rel_pos_w", source, &cfg)
+                .unwrap();
+        assert_eq!(actual.to_vec2::<f32>().unwrap(), expected);
+        for shape in [vec![64], vec![27, 63], vec![1, 27, 64], vec![0, 64]] {
+            let tensor = Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap();
+            assert!(
+                maybe_interpolate_rel_pos("encoder.blocks.0.attn.rel_pos_h", tensor, &cfg).is_err()
+            );
+        }
+        let bad = TransformerConfig {
+            ps: 0,
+            ..cfg.clone()
+        };
+        assert!(maybe_interpolate_rel_pos("rel_pos_h", rel_pos_input(27), &bad).is_err());
+        let integer = Tensor::zeros((63, 64), DType::U8, &Device::Cpu).unwrap();
+        assert!(maybe_interpolate_rel_pos("rel_pos_h", integer, &cfg).is_err());
+        let half = rel_pos_input(27).to_dtype(DType::F16).unwrap();
+        assert_eq!(
+            maybe_interpolate_rel_pos("rel_pos_h", half, &cfg)
+                .unwrap()
+                .dtype(),
+            DType::F16
+        );
+        let ordinary = Tensor::zeros((7,), DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(
+            maybe_interpolate_rel_pos("ordinary_rel_pos_h_suffix", ordinary, &bad)
+                .unwrap()
+                .dims(),
+            [7]
+        );
+    }
+    #[test]
+    fn safetensors_rel_pos_overlay_remains_lazy_for_other_weights() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct Spy(Arc<AtomicUsize>);
+        impl SimpleBackend for Spy {
+            fn get(
+                &self,
+                s: Shape,
+                _name: &str,
+                _h: Init,
+                dtype: DType,
+                dev: &Device,
+            ) -> Result<Tensor> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Tensor::zeros(s, dtype, dev)
+            }
+            fn get_unchecked(&self, _name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Tensor::zeros((27, 64), dtype, dev)
+            }
+            fn contains_tensor(&self, _name: &str) -> bool {
+                true
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let base = VarBuilder::from_backend(Box::new(Spy(reads.clone())), DType::F32, Device::Cpu);
+        let vb = var_builder_with_prepared_rel_pos(base, &TransformerConfig::default());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(vb.contains_tensor("ordinary"));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(vb.get((3, 4), "ordinary").unwrap().dims(), [3, 4]);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            vb.get((63, 64), "encoder.blocks.0.attn.rel_pos_h")
+                .unwrap()
+                .dims(),
+            [63, 64]
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an exclusive CUDA test slot"]
+    fn safetensors_rel_pos_overlay_honors_requested_cuda_device() {
+        let device = Device::new_cuda(0).unwrap();
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "encoder.blocks.0.attn.rel_pos_h".to_string(),
+            rel_pos_input(27),
+        );
+        let base = VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu);
+        let vb = var_builder_with_prepared_rel_pos(base, &TransformerConfig::default())
+            .set_device(device);
+        let actual = vb
+            .to_dtype(DType::F16)
+            .get((63, 64), "encoder.blocks.0.attn.rel_pos_h")
+            .unwrap();
+        assert!(matches!(actual.device(), Device::Cuda(_)));
+        assert_eq!(actual.dtype(), DType::F16);
+        assert_eq!(actual.dims(), [63, 64]);
     }
 }
