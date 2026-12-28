@@ -1568,7 +1568,6 @@ fn masks_to_flows_gpu_cuda(
     }
 
     let mut nb_indices = vec![[INVALID_USIZE; 9]; n_pix];
-    let mut grad_indices = vec![[INVALID_USIZE; 9]; n_pix];
     for i in 0..n_pix {
         let cy = pix_y[i] as i32;
         let cx = pix_x[i] as i32;
@@ -1580,9 +1579,6 @@ fn masks_to_flows_gpu_cuda(
                 let ny = ny as usize;
                 let nx = nx as usize;
                 let idx = coord_to_idx[ny * lx + nx];
-                if idx != INVALID_USIZE {
-                    grad_indices[i][k] = idx;
-                }
                 if padded[[ny, nx]] == m0 && idx != INVALID_USIZE {
                     nb_indices[i][k] = idx;
                 }
@@ -1601,22 +1597,14 @@ fn masks_to_flows_gpu_cuda(
     }
 
     let nb_offset = 0;
-    let grad_offset = nb_offset + n_pix * 9;
-    let pix_y_offset = grad_offset + n_pix * 9;
+    // Gradients use the same same-label neighbors as diffusion (upstream #1487).
+    let grad_offset = nb_offset;
+    let pix_y_offset = nb_offset + n_pix * 9;
     let pix_x_offset = pix_y_offset + n_pix;
     let is_center_offset = pix_x_offset + n_pix;
     let mut meta = Vec::<u32>::with_capacity(is_center_offset + n_pix);
 
     for row in &nb_indices {
-        for &idx in row {
-            meta.push(if idx == INVALID_USIZE {
-                INVALID_U32
-            } else {
-                idx as u32
-            });
-        }
-    }
-    for row in &grad_indices {
         for &idx in row {
             meta.push(if idx == INVALID_USIZE {
                 INVALID_U32
@@ -1725,7 +1713,6 @@ fn flow_errors_gpu_cuda(
     }
 
     let mut nb_indices = vec![[INVALID_USIZE; 9]; n_pix];
-    let mut grad_indices = vec![[INVALID_USIZE; 9]; n_pix];
     for i in 0..n_pix {
         let cy = pix_y[i] as i32;
         let cx = pix_x[i] as i32;
@@ -1737,9 +1724,6 @@ fn flow_errors_gpu_cuda(
                 let ny = ny as usize;
                 let nx = nx as usize;
                 let idx = coord_to_idx[ny * lx + nx];
-                if idx != INVALID_USIZE {
-                    grad_indices[i][k] = idx;
-                }
                 if padded[[ny, nx]] == m0 && idx != INVALID_USIZE {
                     nb_indices[i][k] = idx;
                 }
@@ -1758,8 +1742,9 @@ fn flow_errors_gpu_cuda(
     }
 
     let nb_offset = 0;
-    let grad_offset = nb_offset + n_pix * 9;
-    let pix_y_offset = grad_offset + n_pix * 9;
+    // Gradients use the same same-label neighbors as diffusion (upstream #1487).
+    let grad_offset = nb_offset;
+    let pix_y_offset = nb_offset + n_pix * 9;
     let pix_x_offset = pix_y_offset + n_pix;
     let is_center_offset = pix_x_offset + n_pix;
     let label_offset = is_center_offset + n_pix;
@@ -1767,15 +1752,6 @@ fn flow_errors_gpu_cuda(
     let mut meta = Vec::<u32>::with_capacity(count_offset + n_masks);
 
     for row in &nb_indices {
-        for &idx in row {
-            meta.push(if idx == INVALID_USIZE {
-                INVALID_U32
-            } else {
-                idx as u32
-            });
-        }
-    }
-    for row in &grad_indices {
         for &idx in row {
             meta.push(if idx == INVALID_USIZE {
                 INVALID_U32
@@ -1906,29 +1882,20 @@ fn masks_to_flows_with_niter(masks: &Array2<i32>, niter: Option<usize>) -> Resul
     }
 
     // Precompute neighbor indices as direct usize indices (no HashMap during diffusion).
-    // `nb_indices` follows Python's `isneighbor` mask for diffusion, while
-    // `grad_indices` intentionally does not: Python computes final gradients
-    // from `T[neighbors]` without applying `isneighbor`, so adjacent labels may
-    // contribute their heat values at boundaries.
+    // `nb_indices` follows Python's `isneighbor` mask, which applies to both the
+    // diffusion and the final gradients, so adjacent labels never contribute
+    // their heat values at boundaries (upstream #1487).
     let mut nb_indices: Vec<[usize; 9]> = Vec::with_capacity(n_pix);
-    let mut grad_indices: Vec<[usize; 9]> = Vec::with_capacity(n_pix);
     for i in 0..n_pix {
         let mut indices = [INVALID; 9];
-        let mut grad = [INVALID; 9];
         for k in 0..9 {
             let (ny, nx) = neighbors_yx[i][k];
             let idx = coord_to_idx[ny * lx + nx];
-            if idx != INVALID {
-                grad[k] = idx;
-            }
-            if is_neighbor[i][k] {
-                if idx != INVALID {
-                    indices[k] = idx;
-                }
+            if is_neighbor[i][k] && idx != INVALID {
+                indices[k] = idx;
             }
         }
         nb_indices.push(indices);
-        grad_indices.push(grad);
     }
 
     // Diffusion: iterate heat from centers
@@ -1984,7 +1951,7 @@ fn masks_to_flows_with_niter(masks: &Array2<i32>, niter: Option<usize>) -> Resul
     for i in 0..n_pix {
         let y = pix_y[i];
         let x = pix_x[i];
-        let nbs = &grad_indices[i];
+        let nbs = &nb_indices[i];
 
         let t_down = if nbs[2] != INVALID { t[nbs[2]] } else { 0.0 };
         let t_up = if nbs[1] != INVALID { t[nbs[1]] } else { 0.0 };
@@ -2076,7 +2043,6 @@ fn masks_to_flows_3d_with_niter(masks: &Array3<i32>, niter: Option<usize>) -> Re
 
     const INVALID: usize = usize::MAX;
     let mut nb_indices = vec![[INVALID; 7]; n_pix];
-    let mut grad_indices = vec![[INVALID; 7]; n_pix];
     for i in 0..n_pix {
         let z0 = pix_z[i] as i32;
         let y0 = pix_y[i] as i32;
@@ -2088,9 +2054,6 @@ fn masks_to_flows_3d_with_niter(masks: &Array3<i32>, niter: Option<usize>) -> Re
             let nx = x0 + dx;
             if nz >= 0 && nz < lz as i32 && ny >= 0 && ny < ly as i32 && nx >= 0 && nx < lx as i32 {
                 let pos = (nz as usize, ny as usize, nx as usize);
-                if let Some(&idx) = coord_to_idx.get(&pos) {
-                    grad_indices[i][k] = idx;
-                }
                 if padded[pos] == m0 {
                     if let Some(&idx) = coord_to_idx.get(&pos) {
                         nb_indices[i][k] = idx;
@@ -2177,12 +2140,9 @@ fn masks_to_flows_3d_with_niter(masks: &Array3<i32>, niter: Option<usize>) -> Re
             continue;
         }
 
-        let dz =
-            value_at_idx(&t_src, grad_indices[i][1]) - value_at_idx(&t_src, grad_indices[i][2]);
-        let dy =
-            value_at_idx(&t_src, grad_indices[i][3]) - value_at_idx(&t_src, grad_indices[i][4]);
-        let dx =
-            value_at_idx(&t_src, grad_indices[i][5]) - value_at_idx(&t_src, grad_indices[i][6]);
+        let dz = value_at_idx(&t_src, nb_indices[i][1]) - value_at_idx(&t_src, nb_indices[i][2]);
+        let dy = value_at_idx(&t_src, nb_indices[i][3]) - value_at_idx(&t_src, nb_indices[i][4]);
+        let dx = value_at_idx(&t_src, nb_indices[i][5]) - value_at_idx(&t_src, nb_indices[i][6]);
         let mag = (dz * dz + dy * dy + dx * dx).sqrt() + 1e-60;
         result[[0, pz - 1, py - 1, px - 1]] = (dz / mag) as f32;
         result[[1, pz - 1, py - 1, px - 1]] = (dy / mag) as f32;
@@ -4084,18 +4044,67 @@ mod tests {
         assert_eq!(flows[[2, 0, 0, 0]], 0.0);
     }
 
-    #[test]
-    fn test_masks_to_flows_gradient_matches_python_across_touching_labels() {
+    // Reference values from upstream 4d6be39 `masks_to_flows_gpu(..., niter=6)`:
+    // each touching cell gets the same flows as an isolated cell.
+    fn touching_labels_reference() -> (Array2<i32>, Array3<f32>) {
         let masks =
             Array2::from_shape_vec((3, 4), vec![1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2]).unwrap();
+        let (a, b) = (0.7728456, 0.6345941);
+        let flows = vec![
+            a, a, a, a, 0.0, 0.0, 0.0, 0.0, -a, -a, -a, -a, // dy
+            b, -b, b, -b, 1.0, -1.0, 1.0, -1.0, b, -b, b, -b, // dx
+        ];
+        (masks, Array3::from_shape_vec((2, 3, 4), flows).unwrap())
+    }
 
+    #[test]
+    fn test_masks_to_flows_ignores_touching_labels_like_python() {
+        let (masks, expected) = touching_labels_reference();
         let flows = masks_to_flows_with_niter(&masks, Some(6)).unwrap();
-        assert!((flows[[0, 0, 0]] - 0.7728456).abs() < 1e-6);
-        assert!((flows[[1, 0, 0]] - 0.6345941).abs() < 1e-6);
-        assert!((flows[[1, 1, 0]] - 1.0).abs() < 1e-6);
-        assert!((flows[[1, 1, 3]] + 1.0).abs() < 1e-6);
-        assert!((flows[[0, 2, 3]] + 0.7728456).abs() < 1e-6);
-        assert!((flows[[1, 2, 3]] + 0.6345941).abs() < 1e-6);
+        for (idx, &want) in expected.indexed_iter() {
+            assert!((flows[idx] - want).abs() < 1e-6, "{idx:?}: {}", flows[idx]);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_masks_to_flows_cuda_ignores_touching_labels_like_python() {
+        let Ok(device) = candle_core::Device::new_cuda(0) else {
+            return;
+        };
+        let (masks, expected) = touching_labels_reference();
+        let flows = masks_to_flows_gpu(&masks, Some(&device), Some(6)).unwrap();
+        for (idx, &want) in expected.indexed_iter() {
+            assert!((flows[idx] - want).abs() < 1e-6, "{idx:?}: {}", flows[idx]);
+        }
+        let errors = flow_errors_gpu_cuda(&masks, &(expected * 5.0), &device, Some(6)).unwrap();
+        assert!(errors.iter().all(|&e| e < 1e-6), "{errors:?}");
+    }
+
+    #[test]
+    fn test_masks_to_flows_3d_ignores_touching_labels_like_python() {
+        let masks = Array3::from_shape_vec(
+            (2, 2, 4),
+            vec![1, 2, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2],
+        )
+        .unwrap();
+        // Upstream 4d6be39 `masks_to_flows_gpu_3d(..., niter=6)`.
+        let expected: [f32; 48] = [
+            0.7071068, 0.0, 0.7050892, 0.2475626, 0.9325969, 0.7071068, 0.2475626, 0.1128316,
+            -0.2552087, 0.0, -0.9367099, -0.7025913, -0.5773503, -0.2552087, -0.7025913,
+            -0.5773503, 0.7071068, 0.0, 0.7050892, 0.2475626, -0.2552087, 0.0, -0.9367099,
+            -0.7025913, 0.9325969, 0.7071068, 0.2475626, 0.1128316, -0.5773503, -0.2552087,
+            -0.7025913, -0.5773503, 0.0, 1.0, 0.0754885, -0.9367099, 0.2552087, -0.7071068,
+            0.2475626, -0.7025913, 0.2552087, -0.7071068, 0.2475626, -0.7025913, 0.5773503,
+            -0.9325969, 0.1128316, -0.5773503,
+        ];
+        let flows = masks_to_flows_gpu_3d(&masks, None, Some(6)).unwrap();
+        for (i, (&got, &want)) in flows.iter().zip(&expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "flow {i}: got {got}, want {want}"
+            );
+        }
     }
 
     #[test]
