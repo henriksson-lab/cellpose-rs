@@ -144,6 +144,8 @@ pub struct CpDinoWeightManifest {
     pub family: ModelFamily,
     pub required_core: Vec<String>,
     pub required_blocks: Vec<String>,
+    /// Tensors that only some checkpoints contain.
+    pub optional: Vec<String>,
 }
 
 impl CpDinoWeightManifest {
@@ -155,6 +157,7 @@ impl CpDinoWeightManifest {
             family,
             required_core: cp_dino_core_weight_names(),
             required_blocks: cp_dino_block_weight_names(family)?,
+            optional: cp_dino_optional_weight_names(family)?,
         })
     }
 
@@ -254,6 +257,22 @@ pub fn cp_dino_block_weight_names(family: ModelFamily) -> Result<Vec<String>> {
             format!("{block}.ls2.gamma"),
         ]);
     }
+    Ok(names)
+}
+
+fn cp_dino_optional_weight_names(family: ModelFamily) -> Result<Vec<String>> {
+    let mut names: Vec<String> = [
+        "encoder.rope_embed.periods",
+        "encoder.patch_embed.norm.weight",
+        "encoder.patch_embed.norm.bias",
+        "diam_labels",
+        "diam_mean",
+    ]
+    .map(str::to_string)
+    .into();
+    names.extend(
+        (0..family.dino_depth()?).map(|i| format!("encoder.blocks.{i}.attn.qkv.bias_mask")),
+    );
     Ok(names)
 }
 
@@ -614,7 +633,9 @@ fn synchronize_tensor(tensor: &Tensor) -> Result<()> {
 
 /// Load a Cellpose-SAM model from a .pth or .safetensors file.
 ///
-/// Automatically detects format based on file extension.
+/// The format is detected from the file contents, because both CP-SAM
+/// (`cpsam`) and Python fine-tunes (`cellpose_1712345678.12`) have names
+/// without a meaningful extension.
 pub fn load_model(
     path: &std::path::Path,
     config: &TransformerConfig,
@@ -640,29 +661,10 @@ pub fn load_model_with_dtype(
     let requested_dtype = dtype;
     let execution_dtype = execution_dtype(dtype, device);
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
     inspect_cp_sam_checkpoint(path, config)?;
 
-    // Load weights in their native precision first. Cellpose's canonical
-    // CP-SAM file is a PyTorch checkpoint named "cpsam" with no extension.
-    let vb = match ext.as_str() {
-        "" | "pth" | "pt" => var_builder_from_pth_contiguous(path, DType::F32, device, config)?,
-        _ => unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)? },
-    };
-
-    let vb = normalize_cellpose_weight_names(vb)?;
-    // PTH already prepares relative-position tables. Preserve lazy mmap reads
-    // for other safetensors weights while applying the same preparation here.
-    let vb = if matches!(ext.as_str(), "" | "pth" | "pt") {
-        vb
-    } else {
-        var_builder_with_prepared_rel_pos(vb, config)
-    };
-    validate_cp_sam_weight_manifest(&vb, config)?;
+    // Load weights in their native precision first.
+    let vb = cp_sam_f32_var_builder(path, config, device)?;
 
     let vb = if execution_dtype != DType::F32 {
         vb.to_dtype(execution_dtype)
@@ -673,6 +675,38 @@ pub fn load_model_with_dtype(
     Transformer::new_with_dtype_state(config, vb, requested_dtype, execution_dtype)
 }
 
+/// Whether `path` is a PyTorch zip checkpoint; anything else is treated as safetensors.
+fn is_pth_checkpoint(path: &std::path::Path) -> Result<bool> {
+    let mut magic = Vec::with_capacity(4);
+    std::fs::File::open(path)?.take(4).read_to_end(&mut magic)?;
+    Ok(magic == b"PK\x03\x04")
+}
+
+/// Open a CP-SAM checkpoint with normalized names and prepared position tables.
+fn cp_sam_f32_var_builder(
+    path: &std::path::Path,
+    config: &TransformerConfig,
+    device: &Device,
+) -> Result<VarBuilder<'static>> {
+    let vb = if is_pth_checkpoint(path)? {
+        normalize_cellpose_weight_names(var_builder_from_pth_contiguous(
+            path,
+            DType::F32,
+            device,
+            config,
+        )?)?
+    } else {
+        // SAFETY: the file must not be modified while mapped. Checkpoints are
+        // treated as immutable; downloads are published with an atomic rename.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device)? };
+        // PTH already prepares relative-position tables. Preserve lazy mmap reads
+        // for other safetensors weights while applying the same preparation here.
+        var_builder_with_prepared_rel_pos(normalize_cellpose_weight_names(vb)?, config)
+    };
+    validate_cp_sam_weight_manifest(&vb, config)?;
+    Ok(vb)
+}
+
 pub fn default_inference_dtype(_device: &Device) -> DType {
     // Python defaults CP-SAM to bfloat16 regardless of device. The loader may
     // still coerce the execution dtype for Candle backends that cannot run it.
@@ -680,7 +714,8 @@ pub fn default_inference_dtype(_device: &Device) -> DType {
 }
 
 pub fn execution_dtype(dtype: DType, device: &Device) -> DType {
-    if dtype == DType::BF16 && matches!(device, Device::Cpu) {
+    // Candle's relative-position attention kernels on CPU and CUDA are F32-only.
+    if matches!(dtype, DType::BF16 | DType::F16) && !device.is_metal() {
         DType::F32
     } else {
         dtype
@@ -757,14 +792,10 @@ pub fn inspect_cp_sam_checkpoint(
     path: &std::path::Path,
     config: &TransformerConfig,
 ) -> Result<CpSamCheckpointIndex> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut index = match ext.as_str() {
-        "" | "pth" | "pt" => inspect_pth_checkpoint(path)?,
-        _ => inspect_safetensors_checkpoint(path)?,
+    let mut index = if is_pth_checkpoint(path)? {
+        inspect_pth_checkpoint(path)?
+    } else {
+        inspect_safetensors_checkpoint(path)?
     };
     normalize_checkpoint_index_names(&mut index)?;
     index.validate_manifest(config)?;
@@ -772,14 +803,10 @@ pub fn inspect_cp_sam_checkpoint(
 }
 
 pub fn inspect_checkpoint_model_family(path: &std::path::Path) -> Result<ModelFamily> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut index = match ext.as_str() {
-        "" | "pth" | "pt" => inspect_pth_checkpoint(path)?,
-        _ => inspect_safetensors_checkpoint(path)?,
+    let mut index = if is_pth_checkpoint(path)? {
+        inspect_pth_checkpoint(path)?
+    } else {
+        inspect_safetensors_checkpoint(path)?
     };
     normalize_checkpoint_index_names(&mut index)?;
     ModelFamily::from_checkpoint_index(&index)
@@ -800,9 +827,14 @@ pub fn load_cp_sam_required_checkpoint_tensors_f32(
 ) -> Result<HashMap<String, OwnedCheckpointTensor>> {
     let index = inspect_cp_sam_checkpoint(path, config)?;
     let manifest = CpSamWeightManifest::from_config(config);
+    let optional = manifest
+        .optional
+        .iter()
+        .filter(|name| index.tensors.contains_key(*name));
     manifest
         .required
         .iter()
+        .chain(optional)
         .map(|name| {
             load_cp_sam_checkpoint_tensor_from_index(path, config, &index, name)
                 .map(|tensor| (name.clone(), tensor))
@@ -814,21 +846,23 @@ pub fn load_cp_dino_required_checkpoint_tensors_f32(
     path: &std::path::Path,
     family: ModelFamily,
 ) -> Result<(CpSamCheckpointIndex, HashMap<String, OwnedCheckpointTensor>)> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut index = match ext.as_str() {
-        "" | "pth" | "pt" => inspect_pth_checkpoint(path)?,
-        _ => inspect_safetensors_checkpoint(path)?,
+    let mut index = if is_pth_checkpoint(path)? {
+        inspect_pth_checkpoint(path)?
+    } else {
+        inspect_safetensors_checkpoint(path)?
     };
     normalize_checkpoint_index_names(&mut index)?;
     let manifest = CpDinoWeightManifest::from_family(family)?;
     manifest.validate_required_index(&index)?;
+    let optional = manifest
+        .optional
+        .iter()
+        .filter(|name| index.tensors.contains_key(*name))
+        .cloned();
     let tensors = manifest
         .required_all()
         .into_iter()
+        .chain(optional)
         .map(|name| {
             load_checkpoint_tensor_from_index(path, &index, &name).map(|tensor| (name, tensor))
         })
@@ -1156,7 +1190,14 @@ fn read_strided_f32_tensor(
     let zip_reader = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut zip = zip::ZipArchive::new(zip_reader).map_err(candle_core::Error::wrap)?;
     let mut reader = zip.by_name(&info.path).map_err(candle_core::Error::wrap)?;
-    let mut bytes = vec![0u8; info.storage_size * info.dtype.size_in_bytes()];
+    let byte_len = info
+        .storage_size
+        .checked_mul(info.dtype.size_in_bytes())
+        .filter(|&len| len as u64 <= reader.size())
+        .ok_or_else(|| {
+            candle_core::Error::msg(format!("invalid storage size for tensor {}", info.name))
+        })?;
+    let mut bytes = vec![0u8; byte_len];
     reader.read_exact(&mut bytes)?;
 
     let storage: Vec<f32> = bytes
@@ -1164,32 +1205,40 @@ fn read_strided_f32_tensor(
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
 
-    let data: Vec<f32> = strided_offsets(&info.layout)
-        .into_iter()
-        .map(|idx| storage[idx])
-        .collect();
+    let data = strided_values(
+        &storage,
+        info.layout.dims(),
+        info.layout.stride(),
+        // Candle's pickle reader stores the start offset in bytes.
+        info.layout.start_offset() / info.dtype.size_in_bytes(),
+    )
+    .ok_or_else(|| candle_core::Error::msg(format!("tensor {} exceeds its storage", info.name)))?;
 
     Tensor::from_vec(data, info.layout.dims(), &Device::Cpu)
 }
 
-fn strided_offsets(layout: &candle_core::Layout) -> Vec<usize> {
-    let dims = layout.dims();
-    let strides = layout.stride();
-    let elem_count: usize = dims.iter().product();
-    let mut offsets = Vec::with_capacity(elem_count);
-
-    for linear in 0..elem_count {
-        let mut rem = linear;
-        let mut offset = layout.start_offset();
-        for axis in (0..dims.len()).rev() {
-            let coord = rem % dims[axis];
-            rem /= dims[axis];
-            offset += coord * strides[axis];
-        }
-        offsets.push(offset);
+/// Gather a strided view in row-major order, or `None` if it leaves `storage`.
+fn strided_values(
+    storage: &[f32],
+    dims: &[usize],
+    strides: &[usize],
+    start: usize,
+) -> Option<Vec<f32>> {
+    let elem_count = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
+    if elem_count > storage.len() || dims.len() != strides.len() {
+        return None;
     }
-
-    offsets
+    (0..elem_count)
+        .map(|linear| {
+            let mut rem = linear;
+            let mut offset = start;
+            for (&dim, &stride) in dims.iter().zip(strides).rev() {
+                offset = offset.checked_add((rem % dim).checked_mul(stride)?)?;
+                rem /= dim;
+            }
+            storage.get(offset).copied()
+        })
+        .collect()
 }
 
 /// Load a Cellpose-SAM model with mutable parameters for training.
@@ -1200,16 +1249,46 @@ pub fn load_model_for_training(
     config: &TransformerConfig,
     device: &Device,
 ) -> Result<(Transformer, candle_nn::VarMap)> {
-    let mut var_map = candle_nn::VarMap::new();
-
-    // Load pretrained weights into VarMap
-    var_map.load(path)?;
+    let var_map = candle_nn::VarMap::new();
+    let pretrained = cp_sam_f32_var_builder(path, config, device)?;
+    let manifest = CpSamWeightManifest::from_config(config);
+    {
+        // `VarMap::load` only overwrites variables that already exist, so the
+        // map has to be filled with the pretrained tensors explicitly.
+        let mut vars = var_map.data().lock().unwrap_or_else(|e| e.into_inner());
+        for name in &manifest.required {
+            let tensor = pretrained.get_unchecked_dtype(name, DType::F32)?;
+            vars.insert(name.clone(), candle_core::Var::from_tensor(&tensor)?);
+        }
+        for name in &manifest.optional {
+            let tensor = if pretrained.contains_tensor(name) {
+                pretrained.get_unchecked_dtype(name, DType::F32)?
+            } else {
+                Tensor::from_vec(vec![30.0f32], 1, device)?
+            };
+            vars.insert(name.clone(), candle_core::Var::from_tensor(&tensor)?);
+        }
+    }
 
     // Build model from VarMap
+    let loaded = var_map.all_vars().len();
     let vb = candle_nn::VarBuilder::from_varmap(&var_map, DType::F32, device);
     let net = Transformer::new(config, vb)?;
+    if var_map.all_vars().len() != loaded {
+        candle_core::bail!("model requested tensors that are not in the checkpoint manifest");
+    }
 
     Ok((net, var_map))
+}
+
+/// Variables to optimize: everything except the parameters Python creates with
+/// `requires_grad=False`.
+pub fn trainable_vars(var_map: &candle_nn::VarMap) -> Vec<candle_core::Var> {
+    let vars = var_map.data().lock().unwrap_or_else(|e| e.into_inner());
+    vars.iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "W2" | "diam_labels" | "diam_mean"))
+        .map(|(_, var)| var.clone())
+        .collect()
 }
 
 /// Default model directory (~/.cellpose/models/).
@@ -1288,21 +1367,29 @@ pub fn download_model_named(
         return Err(format!("Download failed with status: {}", response.status()).into());
     }
 
-    // Stream to file chunk by chunk to handle large files
-    let mut file = std::fs::File::create(&dest)?;
-    let size = std::io::copy(&mut response, &mut file)?;
-
-    if verbose {
-        eprintln!("Downloaded {} bytes ({:.0} MB)", size, size as f64 / 1e6);
+    // Stream to a temporary file and rename, so that an interrupted download is
+    // never mistaken for a valid model.
+    let expected = response.content_length();
+    let partial = model_dir.join(format!(".{model_name}.{}.part", std::process::id()));
+    let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut file = std::fs::File::create(&partial)?;
+        let size = std::io::copy(&mut response, &mut file)?;
+        file.sync_all()?;
+        if verbose {
+            eprintln!("Downloaded {} bytes ({:.0} MB)", size, size as f64 / 1e6);
+        }
+        if expected.is_some_and(|expected| expected != size) || size < 1_000_000 {
+            return Err("Download appears to have failed (file too small). \
+                Try downloading manually from Hugging Face and placing it at the model path."
+                .into());
+        }
+        std::fs::rename(&partial, &dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        std::fs::remove_file(&partial).ok();
     }
-
-    if size < 1_000_000 {
-        // Likely got an error page instead of the model file
-        std::fs::remove_file(&dest).ok();
-        return Err("Download appears to have failed (file too small). \
-            Try downloading manually from Hugging Face and placing it at the model path."
-            .into());
-    }
+    result?;
 
     if verbose {
         eprintln!("Saved model to {}", dest.display());
@@ -1915,5 +2002,61 @@ mod tests {
         assert!(matches!(actual.device(), Device::Cuda(_)));
         assert_eq!(actual.dtype(), DType::F16);
         assert_eq!(actual.dims(), [63, 64]);
+    }
+
+    #[test]
+    fn checkpoint_format_is_detected_from_contents() {
+        let dir = std::env::temp_dir().join(format!("cellpose-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pth = dir.join("cellpose_1712345678.12");
+        std::fs::write(&pth, b"PK\x03\x04rest").unwrap();
+        let safetensors = dir.join("mymodel");
+        std::fs::write(&safetensors, b"\x08\0\0\0\0\0\0\0{}").unwrap();
+        let empty = dir.join("empty.pth");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(is_pth_checkpoint(&pth).unwrap());
+        assert!(!is_pth_checkpoint(&safetensors).unwrap());
+        assert!(!is_pth_checkpoint(&empty).unwrap());
+        assert!(inspect_checkpoint_model_family(&pth).is_err());
+        assert!(inspect_checkpoint_model_family(&empty).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strided_values_checks_bounds() {
+        let storage: Vec<f32> = (0..12).map(|v| v as f32).collect();
+        // Transposed 2x3 view starting at element 6.
+        assert_eq!(
+            strided_values(&storage, &[3, 2], &[1, 3], 6).unwrap(),
+            [6.0, 9.0, 7.0, 10.0, 8.0, 11.0]
+        );
+        assert!(strided_values(&storage, &[3, 2], &[1, 3], 7).is_none());
+        assert!(strided_values(&storage, &[usize::MAX, 2], &[1, 3], 0).is_none());
+        assert!(strided_values(&storage, &[3, 2], &[usize::MAX, 3], 0).is_none());
+    }
+
+    #[test]
+    fn half_precision_executes_as_f32_on_cpu() {
+        for dtype in [DType::BF16, DType::F16] {
+            assert_eq!(execution_dtype(dtype, &Device::Cpu), DType::F32);
+        }
+    }
+
+    #[test]
+    fn training_loader_uses_pretrained_weights_when_model_available() {
+        let path = default_model_dir().join("cpsam");
+        if !path.exists() {
+            return;
+        }
+        let config = TransformerConfig::default();
+        let (net, var_map) = load_model_for_training(&path, &config, &Device::Cpu).unwrap();
+        assert!(net.diam_mean > 0.0);
+        let want = load_cp_sam_checkpoint_tensor_f32(&path, &config, "out.weight").unwrap();
+        let vars = var_map.data().lock().unwrap();
+        let got = vars["out.weight"].flatten_all().unwrap();
+        assert_eq!(got.to_vec1::<f32>().unwrap(), want.data);
+        let total = vars.len();
+        drop(vars);
+        assert_eq!(trainable_vars(&var_map).len(), total - 3);
     }
 }

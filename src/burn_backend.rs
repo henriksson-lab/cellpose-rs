@@ -11,7 +11,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 use std::sync::Mutex;
-#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 use std::time::Instant;
 
 use crate::core::{InferenceBatchOutput, InferenceNetwork, RunNetTiming};
@@ -38,6 +37,8 @@ pub struct BurnCpsamModel {
     pub config: TransformerConfig,
     pub checkpoint: CpSamCheckpointIndex,
     pub weights: BurnCpSamWeights,
+    /// CUDA device used by the `burn-cuda` backend.
+    pub device_ordinal: usize,
     #[cfg(feature = "burn-flex")]
     flex_tensors: Mutex<Option<BurnCpsamTensors>>,
     #[cfg(feature = "burn-cuda")]
@@ -50,6 +51,8 @@ pub struct BurnCpdinoModel {
     pub config: TransformerConfig,
     pub checkpoint: CpSamCheckpointIndex,
     pub weights: BurnCpDinoWeights,
+    /// CUDA device used by the `burn-cuda` backend.
+    pub device_ordinal: usize,
     #[cfg(feature = "burn-flex")]
     flex_tensors: Mutex<Option<BurnCpDinoNoRopeTensors>>,
     #[cfg(feature = "burn-cuda")]
@@ -62,11 +65,116 @@ pub struct BurnCpSamWeights {
     pub tensors: HashMap<String, OwnedCheckpointTensor>,
 }
 
+/// Burn panics on shape mismatches, so reject inconsistent checkpoints up front.
+fn validate_shapes(
+    tensors: &HashMap<String, OwnedCheckpointTensor>,
+    expected: impl Fn(&str) -> Option<Vec<usize>>,
+) -> Result<()> {
+    for (name, tensor) in tensors {
+        if let Some(want) = expected(name) {
+            if tensor.shape != want {
+                return Err(CellposeError::Shape(format!(
+                    "checkpoint tensor {name} has shape {:?}, expected {want:?}",
+                    tensor.shape
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cp_sam_expected_shape(name: &str, config: &TransformerConfig) -> Option<Vec<usize>> {
+    let dim = config.backbone.embed_dim();
+    let ps = config.ps;
+    let grid = config.bsize / ps;
+    let pixels = config.nout * ps * ps;
+    let leaf = name
+        .strip_prefix("encoder.blocks.")
+        .and_then(|rest| rest.split_once('.'))
+        .map_or(name, |(_, leaf)| leaf);
+    Some(match leaf {
+        "encoder.patch_embed.proj.weight" => vec![dim, 3, ps, ps],
+        "encoder.pos_embed" => vec![1, grid, grid, dim],
+        "encoder.neck.0.weight" => vec![256, dim, 1, 1],
+        "encoder.neck.2.weight" => vec![256, 256, 3, 3],
+        "encoder.neck.1.weight" | "encoder.neck.1.bias" => vec![256],
+        "encoder.neck.3.weight" | "encoder.neck.3.bias" => vec![256],
+        "out.weight" => vec![pixels, 256, 1, 1],
+        "out.bias" => vec![pixels],
+        "W2" => vec![pixels, config.nout, ps, ps],
+        "attn.qkv.weight" => vec![3 * dim, dim],
+        "attn.qkv.bias" => vec![3 * dim],
+        "attn.proj.weight" => vec![dim, dim],
+        "attn.rel_pos_h" | "attn.rel_pos_w" => {
+            vec![2 * grid - 1, dim / config.backbone.num_heads()]
+        }
+        "mlp.lin1.weight" => vec![4 * dim, dim],
+        "mlp.lin1.bias" => vec![4 * dim],
+        "mlp.lin2.weight" => vec![dim, 4 * dim],
+        "encoder.patch_embed.proj.bias"
+        | "norm1.weight"
+        | "norm1.bias"
+        | "norm2.weight"
+        | "norm2.bias"
+        | "attn.proj.bias"
+        | "mlp.lin2.bias" => vec![dim],
+        "diam_mean" | "diam_labels" => vec![1],
+        _ => return None,
+    })
+}
+
+fn cp_dino_expected_shape(
+    name: &str,
+    dim: usize,
+    config: &TransformerConfig,
+) -> Option<Vec<usize>> {
+    let pixels = config.nout * config.ps * config.ps;
+    let leaf = name
+        .strip_prefix("encoder.blocks.")
+        .and_then(|rest| rest.split_once('.'))
+        .map_or(name, |(_, leaf)| leaf);
+    Some(match leaf {
+        "encoder.cls_token" => vec![1, 1, dim],
+        "encoder.storage_tokens" => vec![1, 4, dim],
+        "out.weight" => vec![pixels, dim],
+        "out.bias" => vec![pixels],
+        "W2" => vec![pixels, config.nout, config.ps, config.ps],
+        "attn.qkv.weight" => vec![3 * dim, dim],
+        "attn.qkv.bias" | "attn.qkv.bias_mask" => vec![3 * dim],
+        "attn.proj.weight" => vec![dim, dim],
+        "mlp.fc1.weight" => vec![4 * dim, dim],
+        "mlp.fc1.bias" => vec![4 * dim],
+        "mlp.fc2.weight" => vec![dim, 4 * dim],
+        "encoder.patch_embed.proj.bias"
+        | "encoder.patch_embed.norm.weight"
+        | "encoder.patch_embed.norm.bias"
+        | "encoder.norm.weight"
+        | "encoder.norm.bias"
+        | "norm1.weight"
+        | "norm1.bias"
+        | "norm2.weight"
+        | "norm2.bias"
+        | "attn.proj.bias"
+        | "mlp.fc2.bias"
+        | "ls1.gamma"
+        | "ls2.gamma" => vec![dim],
+        "diam_mean" | "diam_labels" => vec![1],
+        _ => return None,
+    })
+}
+
+fn tile_shape_error(tiles: &Array4<f32>, requirement: &str) -> CellposeError {
+    CellposeError::Shape(format!(
+        "unsupported tile batch {:?}: {requirement}",
+        tiles.shape()
+    ))
+}
+
 impl BurnCpSamWeights {
     pub fn load(model_path: impl AsRef<Path>, config: &TransformerConfig) -> Result<Self> {
-        Ok(Self {
-            tensors: load_cp_sam_required_checkpoint_tensors_f32(model_path.as_ref(), config)?,
-        })
+        let tensors = load_cp_sam_required_checkpoint_tensors_f32(model_path.as_ref(), config)?;
+        validate_shapes(&tensors, |name| cp_sam_expected_shape(name, config))?;
+        Ok(Self { tensors })
     }
 
     pub fn tensor(&self, name: &str) -> Option<&OwnedCheckpointTensor> {
@@ -136,12 +244,15 @@ impl BurnCpDinoWeights {
     }
 }
 
+/// dinov3's ViT-B/16 and ViT-L/16 use `layernormbf16`, i.e. `eps=1e-5`.
+const CPDINO_NORM_EPS: f64 = 1e-5;
+
 /// Burn tensors for the CPDINO patch embedding and token normalization.
 pub struct BurnCpDinoPatchEmbedTensors {
     pub proj_weight: burn::tensor::Tensor<4>,
     pub proj_bias: burn::tensor::Tensor<1>,
-    pub norm_weight: burn::tensor::Tensor<1>,
-    pub norm_bias: burn::tensor::Tensor<1>,
+    /// Weight and bias of the optional patch norm; `None` is Python's `nn.Identity`.
+    pub norm: Option<(burn::tensor::Tensor<1>, burn::tensor::Tensor<1>)>,
     pub patch_size: usize,
 }
 
@@ -171,10 +282,13 @@ impl BurnCpDinoPatchEmbedTensors {
         let x = x
             .permute([0, 2, 3, 1])
             .reshape([batch, height * width, channels]);
-        (
-            layer_norm_rank3_last_dim(x, self.norm_weight.clone(), self.norm_bias.clone(), 1e-6),
-            (height, width),
-        )
+        let x = match &self.norm {
+            Some((weight, bias)) => {
+                layer_norm_rank3_last_dim(x, weight.clone(), bias.clone(), CPDINO_NORM_EPS)
+            }
+            None => x,
+        };
+        (x, (height, width))
     }
 }
 
@@ -205,24 +319,21 @@ pub fn load_burn_cpdino_patch_embed_tensors(
                 "missing staged Burn tensor encoder.patch_embed.proj.bias".to_string(),
             )
         })?;
-    let embed_dim = *proj_weight
-        .shape
-        .first()
-        .ok_or_else(|| CellposeError::Shape("CPDINO patch projection weight is empty".into()))?;
-    let norm_weight = match weights.tensor("encoder.patch_embed.norm.weight") {
-        Some(tensor) => checkpoint_tensor_to_burn(tensor, device)?,
-        None => burn::tensor::Tensor::<1>::ones([embed_dim], device),
-    };
-    let norm_bias = match weights.tensor("encoder.patch_embed.norm.bias") {
-        Some(tensor) => checkpoint_tensor_to_burn(tensor, device)?,
-        None => burn::tensor::Tensor::<1>::zeros([embed_dim], device),
+    let norm = match (
+        weights.tensor("encoder.patch_embed.norm.weight"),
+        weights.tensor("encoder.patch_embed.norm.bias"),
+    ) {
+        (Some(weight), Some(bias)) => Some((
+            checkpoint_tensor_to_burn(weight, device)?,
+            checkpoint_tensor_to_burn(bias, device)?,
+        )),
+        _ => None,
     };
 
     Ok(BurnCpDinoPatchEmbedTensors {
         proj_weight: checkpoint_tensor_to_burn(proj_weight, device)?,
         proj_bias: checkpoint_tensor_to_burn(proj_bias, device)?,
-        norm_weight,
-        norm_bias,
+        norm,
         patch_size,
     })
 }
@@ -291,7 +402,7 @@ impl BurnCpDinoHeadTensors {
             patch_tokens,
             self.norm_weight.clone(),
             self.norm_bias.clone(),
-            1e-6,
+            CPDINO_NORM_EPS,
         );
         let readout = burn::tensor::module::linear(
             normalized,
@@ -352,7 +463,7 @@ impl BurnCpDinoHeadTensors {
             patch_tokens,
             self.norm_weight.clone(),
             self.norm_bias.clone(),
-            1e-6,
+            CPDINO_NORM_EPS,
         );
         let readout = burn::tensor::module::linear(
             normalized,
@@ -572,7 +683,7 @@ impl BurnCpDinoBlockTensors {
             tokens,
             self.norm1_weight.clone(),
             self.norm1_bias.clone(),
-            1e-6,
+            CPDINO_NORM_EPS,
         );
         if let Some(device) = device {
             sync_burn_for_timing(device, timing.is_some())?;
@@ -658,7 +769,7 @@ impl BurnCpDinoBlockTensors {
             tokens,
             self.norm2_weight.clone(),
             self.norm2_bias.clone(),
-            1e-6,
+            CPDINO_NORM_EPS,
         );
         let hidden = burn::tensor::activation::gelu(burn::tensor::module::linear(
             normalized,
@@ -985,6 +1096,7 @@ impl BurnCpsamModel {
             config,
             checkpoint,
             weights,
+            device_ordinal: 0,
             #[cfg(feature = "burn-flex")]
             flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
@@ -1002,6 +1114,7 @@ impl BurnCpsamModel {
             config,
             checkpoint,
             weights,
+            device_ordinal: 0,
             #[cfg(feature = "burn-flex")]
             flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
@@ -1076,9 +1189,7 @@ impl BurnCpsamModel {
         device: &burn::tensor::Device,
         f: impl FnOnce(&BurnCpsamTensors) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self.flex_tensors.lock().map_err(|_| {
-            CellposeError::Model("Burn Flex tensor cache mutex was poisoned".to_string())
-        })?;
+        let mut guard = self.flex_tensors.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(load_burn_cpsam_tensors(
                 &self.weights,
@@ -1095,9 +1206,7 @@ impl BurnCpsamModel {
         device: &burn::tensor::Device,
         f: impl FnOnce(&BurnCpsamTensors) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self.cuda_tensors.lock().map_err(|_| {
-            CellposeError::Model("Burn CUDA tensor cache mutex was poisoned".to_string())
-        })?;
+        let mut guard = self.cuda_tensors.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(load_burn_cpsam_tensors(
                 &self.weights,
@@ -1126,7 +1235,7 @@ impl BurnCpsamModel {
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
-        let device = burn::tensor::Device::cuda(0);
+        let device = burn::tensor::Device::cuda(self.device_ordinal);
         self.with_cuda_tensors(&device, |tensors| {
             self.forward_tiles_with_backend(tiles, &device, tensors, timing)
         })
@@ -1155,6 +1264,7 @@ impl BurnCpdinoModel {
             config,
             checkpoint,
             weights,
+            device_ordinal: 0,
             #[cfg(feature = "burn-flex")]
             flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
@@ -1170,6 +1280,9 @@ impl BurnCpdinoModel {
     ) -> Result<Self> {
         let (checkpoint, tensors) =
             load_cp_dino_required_checkpoint_tensors_f32(model_path.as_ref(), family)?;
+        validate_shapes(&tensors, |name| {
+            cp_dino_expected_shape(name, family.embed_dim(), &config)
+        })?;
         let weights = BurnCpDinoWeights::from_required_tensors(family, tensors)?;
         Ok(Self::from_checkpoint_index_and_weights(
             model_path, config, checkpoint, weights,
@@ -1235,9 +1348,7 @@ impl BurnCpdinoModel {
         device: &burn::tensor::Device,
         f: impl FnOnce(&BurnCpDinoNoRopeTensors) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self.flex_tensors.lock().map_err(|_| {
-            CellposeError::Model("Burn Flex CPDINO tensor cache mutex was poisoned".to_string())
-        })?;
+        let mut guard = self.flex_tensors.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(load_burn_cpdino_no_rope_tensors(
                 &self.weights,
@@ -1254,9 +1365,7 @@ impl BurnCpdinoModel {
         device: &burn::tensor::Device,
         f: impl FnOnce(&BurnCpDinoNoRopeTensors) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self.cuda_tensors.lock().map_err(|_| {
-            CellposeError::Model("Burn CUDA CPDINO tensor cache mutex was poisoned".to_string())
-        })?;
+        let mut guard = self.cuda_tensors.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(load_burn_cpdino_no_rope_tensors(
                 &self.weights,
@@ -1285,7 +1394,7 @@ impl BurnCpdinoModel {
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
-        let device = burn::tensor::Device::cuda(0);
+        let device = burn::tensor::Device::cuda(self.device_ordinal);
         self.with_cuda_tensors(&device, |tensors| {
             self.forward_tiles_with_backend(tiles, &device, tensors, timing)
         })
@@ -1308,6 +1417,7 @@ impl Clone for BurnCpsamModel {
             config: self.config.clone(),
             checkpoint: self.checkpoint.clone(),
             weights: self.weights.clone(),
+            device_ordinal: self.device_ordinal,
             #[cfg(feature = "burn-flex")]
             flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
@@ -1323,6 +1433,7 @@ impl Clone for BurnCpdinoModel {
             config: self.config.clone(),
             checkpoint: self.checkpoint.clone(),
             weights: self.weights.clone(),
+            device_ordinal: self.device_ordinal,
             #[cfg(feature = "burn-flex")]
             flex_tensors: Mutex::new(None),
             #[cfg(feature = "burn-cuda")]
@@ -1364,6 +1475,17 @@ impl InferenceNetwork for BurnCpsamModel {
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
+        let (_, channels, height, width) = tiles.dim();
+        let bsize = self.config.bsize;
+        let proj = self.weights.tensor("encoder.patch_embed.proj.weight");
+        if proj.is_some_and(|w| w.shape.get(1) != Some(&channels))
+            || (height, width) != (bsize, bsize)
+        {
+            return Err(tile_shape_error(
+                tiles,
+                &format!("the Burn CP-SAM backend needs 3-channel {bsize}x{bsize} tiles"),
+            ));
+        }
         self.forward_tiles_impl(tiles, timing)
     }
 }
@@ -1378,6 +1500,18 @@ impl InferenceNetwork for BurnCpdinoModel {
         tiles: &Array4<f32>,
         timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
+        let (_, channels, height, width) = tiles.dim();
+        let ps = self.config.ps;
+        let proj = self.weights.tensor("encoder.patch_embed.proj.weight");
+        if proj.is_some_and(|w| w.shape.get(1).is_none_or(|&max| channels > max))
+            || height % ps != 0
+            || width % ps != 0
+        {
+            return Err(tile_shape_error(
+                tiles,
+                &format!("too many channels, or tile size not divisible by {ps}"),
+            ));
+        }
         self.forward_tiles_impl(tiles, timing)
     }
 }
@@ -1427,7 +1561,6 @@ pub fn checkpoint_linear_weight_to_burn(
     Ok(burn::tensor::Tensor::<2>::from_data(data, device))
 }
 
-#[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
 fn sync_burn_for_timing(device: &burn::tensor::Device, enabled: bool) -> Result<()> {
     if enabled {
         device
@@ -2886,12 +3019,13 @@ mod tests {
             patch.proj_bias.into_data().shape.as_slice(),
             &[ModelFamily::CpdinoVitb.embed_dim()]
         );
+        let (norm_weight, norm_bias) = patch.norm.unwrap();
         assert_eq!(
-            patch.norm_weight.into_data().shape.as_slice(),
+            norm_weight.into_data().shape.as_slice(),
             &[ModelFamily::CpdinoVitb.embed_dim()]
         );
         assert_eq!(
-            patch.norm_bias.into_data().shape.as_slice(),
+            norm_bias.into_data().shape.as_slice(),
             &[ModelFamily::CpdinoVitb.embed_dim()]
         );
     }
@@ -2908,15 +3042,7 @@ mod tests {
 
         let patch = super::load_burn_cpdino_patch_embed_tensors(&weights, &device, 16).unwrap();
 
-        let embed_dim = ModelFamily::CpdinoVitb.embed_dim();
-        assert_eq!(
-            patch.norm_weight.into_data().try_into_vec::<f32>().unwrap(),
-            vec![1.0; embed_dim]
-        );
-        assert_eq!(
-            patch.norm_bias.into_data().try_into_vec::<f32>().unwrap(),
-            vec![0.0; embed_dim]
-        );
+        assert!(patch.norm.is_none());
     }
 
     #[cfg(feature = "burn-flex")]
