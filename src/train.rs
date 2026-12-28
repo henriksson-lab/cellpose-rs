@@ -156,9 +156,31 @@ fn loss_fn_seg(pred: &Tensor, target: &Tensor) -> candle_core::Result<Tensor> {
         .squeeze(1)?
         .gt(0.5)?
         .to_dtype(pred_cp.dtype())?;
-    let loss_cp = candle_nn::loss::binary_cross_entropy_with_logit(&pred_cp, &target_cp)?;
+    let loss_cp = bce_with_logits(&pred_cp, &target_cp)?;
 
     loss_flow + loss_cp
+}
+
+/// Mean binary cross entropy computed from logits without overflow.
+///
+/// Candle's version takes `log(sigmoid(x))`, which is NaN or infinite for
+/// confident predictions.
+fn bce_with_logits(logits: &Tensor, target: &Tensor) -> candle_core::Result<Tensor> {
+    let log_term = (logits.abs()?.neg()?.exp()? + 1.0)?.log()?;
+    ((logits.relu()? - (logits * target)?)? + log_term)?.mean_all()
+}
+
+/// Choose which samples bypass which encoder blocks (`skip[block][sample]`).
+///
+/// The probability grows linearly with depth up to `rdrop`, as in Python.
+fn layer_skips(depth: usize, batch: usize, rdrop: f64, rng: &mut impl Rng) -> Vec<Vec<bool>> {
+    let last = depth.saturating_sub(1).max(1) as f64;
+    (0..depth)
+        .map(|layer| {
+            let p = rdrop * layer as f64 / last;
+            (0..batch).map(|_| rng.random::<f64>() < p).collect()
+        })
+        .collect()
 }
 
 /// Cross entropy over class logits before the final 3 segmentation channels.
@@ -368,26 +390,15 @@ fn reshape_norm_inner(
             };
             let shape = channel_first.shape();
             let (c, h, w) = (shape[0], shape[1], shape[2]);
-            if c == 1 {
-                let mut out = ArrayD::<f32>::zeros(ndarray::IxDyn(&[3, 1, h, w]));
+            let mut out = Array3::<f32>::zeros((3, h, w));
+            for ch in 0..c.min(3) {
                 for y in 0..h {
                     for x in 0..w {
-                        out[ndarray::IxDyn(&[0, 0, y, x])] =
-                            channel_first[ndarray::IxDyn(&[0, y, x])];
+                        out[[ch, y, x]] = channel_first[ndarray::IxDyn(&[ch, y, x])];
                     }
                 }
-                out
-            } else {
-                let mut out = Array3::<f32>::zeros((3, h, w));
-                for ch in 0..c.min(3) {
-                    for y in 0..h {
-                        for x in 0..w {
-                            out[[ch, y, x]] = channel_first[ndarray::IxDyn(&[ch, y, x])];
-                        }
-                    }
-                }
-                out.into_dyn()
             }
+            out.into_dyn()
         }
         ndim => {
             return Err(CellposeError::Shape(format!(
@@ -912,6 +923,35 @@ pub fn train_seg(
         flows: train_flows,
         diams: train_diams,
     };
+    validate_source(&train_source, "train")?;
+    let kept: Vec<usize> = (0..train_labels.len())
+        .filter(|&i| {
+            config.min_train_masks == 0 || count_masks(&train_labels[i]) >= config.min_train_masks
+        })
+        .collect();
+    let mut config = config.clone();
+    let train_source = if kept.len() == train_labels.len() {
+        train_source
+    } else {
+        log::warn!(
+            "{} train images with number of masks less than min_train_masks ({}), removing from train set",
+            train_labels.len() - kept.len(),
+            config.min_train_masks
+        );
+        if kept.is_empty() {
+            return Err(CellposeError::Shape(
+                "no train images have at least min_train_masks masks".into(),
+            ));
+        }
+        config.train_probs = filter_probs(&config.train_probs, Some(&kept), "train_probs")?;
+        TrainSource::OwnedLoaded {
+            images: kept.iter().map(|&i| train_images[i].clone()).collect(),
+            labels: kept.iter().map(|&i| train_labels[i].clone()).collect(),
+            flows: kept.iter().map(|&i| train_flows[i].clone()).collect(),
+            diams: kept.iter().map(|&i| train_diams[i]).collect(),
+        }
+    };
+    let config = &config;
     let test_source =
         if let (Some(images), Some(labels), Some(flows)) = (test_images, test_labels, test_flows) {
             let diams: Vec<f64> = labels
@@ -1106,7 +1146,7 @@ fn train_seg_inner(
     let diam_mean = net.diam_mean;
 
     // Set up optimizer
-    let vars = var_map.all_vars();
+    let vars = network::trainable_vars(&var_map);
     eprintln!("Trainable parameters: {}", vars.len());
 
     let adamw_params = candle_nn::ParamsAdamW {
@@ -1136,6 +1176,7 @@ fn train_seg_inner(
         ));
     }
     let train_probs = normalize_probs(config.train_probs.as_deref(), n_train, "train_probs")?;
+    set_diam_labels(&var_map, &train_source, &candle_device)?;
 
     // Preprocess in-memory images with Python `_reshape_norm` semantics.
     // File-backed sources are loaded lazily to match Python's load_files=False path.
@@ -1232,8 +1273,9 @@ fn train_seg_inner(
             };
 
             // Forward pass
-            let (pred, _style) = net
-                .forward(&img_tensor)
+            let skips = layer_skips(net_config.backbone.depth(), batch, config.rdrop, &mut rng);
+            let pred = net
+                .forward_with_skips(&img_tensor, &skips)
                 .map_err(|e| CellposeError::Inference(e.to_string()))?;
 
             // Compute loss
@@ -1249,14 +1291,21 @@ fn train_seg_inner(
                 loss = (loss + loss_class).map_err(|e| CellposeError::Inference(e.to_string()))?;
             }
 
+            let loss_val: f32 = loss
+                .to_scalar()
+                .map_err(|e| CellposeError::Model(e.to_string()))?;
+            if !loss_val.is_finite() {
+                // Stepping would overwrite every weight with NaN.
+                return Err(CellposeError::Compute(format!(
+                    "training loss became {loss_val} in epoch {epoch}"
+                )));
+            }
+
             // Backward pass and optimizer step
             optimizer
                 .backward_step(&loss)
                 .map_err(|e| CellposeError::Model(e.to_string()))?;
 
-            let loss_val: f32 = loss
-                .to_scalar()
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
             epoch_loss += loss_val as f64 * batch as f64;
         }
 
@@ -1405,6 +1454,23 @@ fn train_seg_inner(
     })
 }
 
+/// Store the mean training diameter in the model, like Python `net.diam_labels`.
+fn set_diam_labels(
+    var_map: &candle_nn::VarMap,
+    source: &TrainSource<'_>,
+    device: &candle_core::Device,
+) -> Result<()> {
+    let n = source.len();
+    let mean = (0..n).map(|i| source.diam(i)).sum::<f64>() / n.max(1) as f64;
+    let vars = var_map.data().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(var) = vars.get("diam_labels") {
+        Tensor::full(mean as f32, var.shape(), device)
+            .and_then(|value| var.set(&value))
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn shuffle_indices(indices: &mut [usize], rng: &mut impl Rng) {
     for i in (1..indices.len()).rev() {
         let j = rng.random_range(0..=i);
@@ -1415,16 +1481,42 @@ fn shuffle_indices(indices: &mut [usize], rng: &mut impl Rng) {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_flow_file_for_image, count_masks, filter_probs, first_mask_plane,
-        label_stack_to_mask_and_target, load_label_stack, lr_schedule, prepare_file_source,
-        reshape_norm, reshape_norm_list, should_eval_test_epoch, shuffle_indices, source_item,
-        TrainConfig, TrainSegResult, TrainSource,
+        bce_with_logits, compute_flow_file_for_image, count_masks, filter_probs, first_mask_plane,
+        label_stack_to_mask_and_target, layer_skips, load_label_stack, lr_schedule,
+        prepare_file_source, reshape_norm, reshape_norm_list, should_eval_test_epoch,
+        shuffle_indices, source_item, TrainConfig, TrainSegResult, TrainSource,
     };
     use crate::io;
     use ndarray::{Array2, Array3, ArrayD};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
     use std::path::PathBuf;
+
+    #[test]
+    fn bce_with_logits_stays_finite_and_exact() {
+        let dev = candle_core::Device::Cpu;
+        let logits = candle_core::Var::new(&[200f32, 200.0, -200.0, -200.0, 0.5], &dev).unwrap();
+        let target = candle_core::Tensor::new(&[1f32, 0.0, 1.0, 0.0, 1.0], &dev).unwrap();
+        let loss = bce_with_logits(&logits, &target).unwrap();
+        let want = (400.0 + (1.0 + (-0.5f64).exp()).ln()) / 5.0;
+        assert!((loss.to_scalar::<f32>().unwrap() as f64 - want).abs() < 1e-4);
+        let grads = loss.backward().unwrap();
+        let grad = grads.get(&logits).unwrap().to_vec1::<f32>().unwrap();
+        let sigmoid = 1.0 / (1.0 + (-0.5f32).exp());
+        for (g, want) in grad.iter().zip([0.0, 1.0, -1.0, 0.0, sigmoid - 1.0]) {
+            assert!((g * 5.0 - want).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn layer_skips_grow_with_depth() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let skips = layer_skips(24, 4000, 0.4, &mut rng);
+        let rate = |i: usize| skips[i].iter().filter(|&&s| s).count() as f64 / 4000.0;
+        assert_eq!(rate(0), 0.0);
+        assert!((rate(23) - 0.4).abs() < 0.03);
+        assert!(!layer_skips(24, 4, 0.0, &mut rng).concat().contains(&true));
+    }
 
     #[test]
     fn lr_schedule_matches_python_warmup_points() {
@@ -1790,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn reshape_norm_singleton_channel_3d_matches_python_extra_axis() {
+    fn reshape_norm_pads_single_channel_images_like_python() {
         let mut image = ArrayD::from_elem(ndarray::IxDyn(&[1, 4, 5]), 0.0f32);
         image[ndarray::IxDyn(&[0, 2, 3])] = 13.0;
         let config = TrainConfig {
@@ -1800,10 +1892,10 @@ mod tests {
 
         let reshaped = reshape_norm(&image, &config).unwrap();
 
-        assert_eq!(reshaped.shape(), &[3, 1, 4, 5]);
-        assert_eq!(reshaped[ndarray::IxDyn(&[0, 0, 2, 3])], 13.0);
-        assert_eq!(reshaped[ndarray::IxDyn(&[1, 0, 2, 3])], 0.0);
-        assert_eq!(reshaped[ndarray::IxDyn(&[2, 0, 2, 3])], 0.0);
+        assert_eq!(reshaped.shape(), &[3, 4, 5]);
+        assert_eq!(reshaped[ndarray::IxDyn(&[0, 2, 3])], 13.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[1, 2, 3])], 0.0);
+        assert_eq!(reshaped[ndarray::IxDyn(&[2, 2, 3])], 0.0);
     }
 
     #[test]

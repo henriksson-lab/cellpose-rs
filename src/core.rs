@@ -534,6 +534,13 @@ fn run_net_impl<N: InferenceNetwork + ?Sized>(
 ) -> Result<(Array4<f32>, ndarray::Array2<f32>)> {
     let total_start = Instant::now();
     let (lz, ly, lx, nchan) = imgi.dim();
+    if imgi.is_empty() || batch_size == 0 || bsize == 0 || !tile_overlap.is_finite() {
+        return Err(CellposeError::Shape(format!(
+            "cannot run the network on shape {:?} with batch_size {batch_size}, bsize {bsize} \
+             and tile_overlap {tile_overlap}",
+            imgi.shape()
+        )));
+    }
     let nout = net.output_channels();
     let (ypad1, ypad2, xpad1, xpad2) = transforms::get_pad_yx(ly, lx, 16, 1, Some([bsize, bsize]));
 

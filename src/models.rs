@@ -299,6 +299,10 @@ fn resolve_pretrained_model_path(pretrained_model: &Path) -> Result<PathBuf> {
             )))
         }
     } else {
+        log::warn!(
+            "pretrained model {} not found, using default model {DEFAULT_MODEL_NAME}",
+            pretrained_model.display()
+        );
         cache_model_path(DEFAULT_MODEL_NAME)
     }
 }
@@ -336,7 +340,12 @@ impl CellposeNetwork {
             Self::Burn(_) | Self::BurnDino(_) => {
                 #[cfg(feature = "burn-cuda")]
                 {
-                    "BurnCuda(default)".to_string()
+                    let ordinal = match self {
+                        Self::Burn(net) => net.device_ordinal,
+                        Self::BurnDino(net) => net.device_ordinal,
+                        Self::Candle(_) => 0,
+                    };
+                    format!("BurnCuda({ordinal})")
                 }
                 #[cfg(all(feature = "burn-flex", not(feature = "burn-cuda")))]
                 {
@@ -459,7 +468,7 @@ impl CellposeModel {
 
     /// Create a new CellposeModel with Python's default pretrained model.
     pub fn new_default(device: core::Device, config: Option<TransformerConfig>) -> Result<Self> {
-        Self::new(Path::new("cpsam"), device, config)
+        Self::new(Path::new(DEFAULT_MODEL_NAME), device, config)
     }
 
     /// Create a new CellposeModel from a pretrained safetensors file.
@@ -534,10 +543,17 @@ impl CellposeModel {
                 #[cfg(feature = "burn")]
                 {
                     if model_family.is_dino() {
-                        let net = BurnCpdinoModel::new(&model_path, model_family, config.clone())
-                            .map_err(|e| {
-                            CellposeError::Model(format!("Failed to load Burn CPDINO model: {}", e))
-                        })?;
+                        let mut net =
+                            BurnCpdinoModel::new(&model_path, model_family, config.clone())
+                                .map_err(|e| {
+                                    CellposeError::Model(format!(
+                                        "Failed to load Burn CPDINO model: {}",
+                                        e
+                                    ))
+                                })?;
+                        if let core::Device::Cuda(ordinal) = device {
+                            net.device_ordinal = ordinal;
+                        }
                         let diam_mean = net
                             .weights
                             .tensor("diam_mean")
@@ -545,7 +561,7 @@ impl CellposeModel {
                             .unwrap_or(30.0);
                         (CellposeNetwork::BurnDino(net), diam_mean)
                     } else {
-                        let net =
+                        let mut net =
                             crate::burn_backend::load_cpsam_model(&model_path, config.clone())
                                 .map_err(|e| {
                                     CellposeError::Model(format!(
@@ -553,6 +569,9 @@ impl CellposeModel {
                                         e
                                     ))
                                 })?;
+                        if let core::Device::Cuda(ordinal) = device {
+                            net.device_ordinal = ordinal;
+                        }
                         let diam_mean = net
                             .weights
                             .tensor("diam_mean")
@@ -656,6 +675,7 @@ impl CellposeModel {
         masks_only: bool,
     ) -> Result<EvalOutput> {
         let total_start = Instant::now();
+        validate_eval_params(params)?;
         match eval_mode(params) {
             EvalMode::TwoD => {}
             EvalMode::StitchStack => return self.eval_stitch_stack(img, params),
@@ -667,6 +687,11 @@ impl CellposeModel {
         let mut img_conv = transforms::convert_image(img, params.channel_axis, None, false)?;
         if let Some(t) = timing.as_deref_mut() {
             t.convert_s += t0.elapsed().as_secs_f64();
+        }
+
+        ensure_not_empty(&img_conv)?;
+        if img_conv.ndim() == 4 {
+            return self.eval_planes(&img_conv, params, timing, masks_only);
         }
 
         // Get image dimensions
@@ -778,7 +803,7 @@ impl CellposeModel {
 
         // Compute masks. Python's default resample=True runs dynamics at
         // original size; --no_resample computes masks at network scale.
-        let niter = auto_niter(params.niter, rescale);
+        let niter = auto_niter(params, rescale);
 
         let masks = if params.compute_masks {
             let candle_device = self.device.try_to_candle()?;
@@ -808,7 +833,7 @@ impl CellposeModel {
                     &candle_device,
                     timing.as_deref_mut().map(|t| &mut t.dynamics_detail),
                 )?;
-                result.masks
+                resize_labels_2d(&result.masks, ly, lx)
             };
             if let Some(t) = timing.as_deref_mut() {
                 t.dynamics_s += t0.elapsed().as_secs_f64();
@@ -861,6 +886,46 @@ impl CellposeModel {
         })
     }
 
+    /// Segment every plane of a `[N, Y, X, C]` stack independently.
+    ///
+    /// Like Python, a stack without `do_3d` or stitching gets labels per plane.
+    fn eval_planes(
+        &self,
+        planes: &ArrayD<f32>,
+        params: &EvalParams,
+        mut timing: Option<&mut EvalTiming>,
+        masks_only: bool,
+    ) -> Result<EvalOutput> {
+        if planes.shape()[0] > 1 {
+            log::warn!("3D stack used, but stitch_threshold=0 and do_3D=False, so masks are made per plane only");
+        }
+        let params = EvalParams {
+            channel_axis: Some(2),
+            ..params.clone()
+        };
+        let mut outputs = Vec::with_capacity(planes.shape()[0]);
+        for plane in planes.outer_iter() {
+            outputs.push(self.eval_impl(
+                &plane.to_owned(),
+                &params,
+                timing.as_deref_mut(),
+                masks_only,
+            )?);
+        }
+        if outputs.len() == 1 {
+            return Ok(outputs.remove(0));
+        }
+        // Flows keep their component axis first: [2, N, Y, X].
+        let flow_axis = usize::from(!masks_only);
+        Ok(EvalOutput {
+            masks: stack_planes(&outputs, 0, |o| &o.masks)?,
+            flow_rgb: stack_planes(&outputs, 0, |o| &o.flow_rgb)?,
+            flows: stack_planes(&outputs, flow_axis, |o| &o.flows)?,
+            cellprob: stack_planes(&outputs, 0, |o| &o.cellprob)?,
+            styles: stack_planes(&outputs, 0, |o| &o.styles)?,
+        })
+    }
+
     /// Run segmentation on a batch of 2D images simultaneously.
     ///
     /// All images must be the same size. Runs a single batched GPU forward pass,
@@ -878,6 +943,7 @@ impl CellposeModel {
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
+        validate_eval_params(params)?;
         if eval_mode(params) != EvalMode::TwoD {
             return imgs.iter().map(|img| self.eval(img, params)).collect();
         }
@@ -989,39 +1055,31 @@ impl CellposeModel {
 
         let total_tiles = all_tiles.len() / (3 * tile_h * tile_w);
 
-        // Batched forward pass — all tiles from all images in one go
-        let mut batch_tensor =
-            candle_core::Tensor::from_vec(all_tiles, (total_tiles, 3, tile_h, tile_w), device)
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
-
-        if model_dtype != candle_core::DType::F32 {
-            batch_tensor = batch_tensor
-                .to_dtype(model_dtype)
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
+        // Batched forward pass over the tiles of all images
+        let tile_len = 3 * tile_h * tile_w;
+        let model_err = |e: candle_core::Error| CellposeError::Inference(e.to_string());
+        let mut pred_data: Vec<f32> = Vec::with_capacity(total_tiles * nout * tile_h * tile_w);
+        for chunk in all_tiles.chunks(params.batch_size.saturating_mul(tile_len)) {
+            let n = chunk.len() / tile_len;
+            let batch = candle_core::Tensor::from_slice(chunk, (n, 3, tile_h, tile_w), device)
+                .and_then(|t| t.to_dtype(model_dtype))
+                .map_err(model_err)?;
+            let (pred, _style) = candle_net.forward(&batch).map_err(model_err)?;
+            let pred = pred
+                .to_dtype(candle_core::DType::F32)
+                .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+                .map_err(model_err)?;
+            pred_data.extend(pred);
+            if let Some(progress) = &params.progress {
+                progress(pred_data.len() / (nout * tile_h * tile_w), total_tiles);
+            }
         }
-
-        let (pred, _style) = candle_net
-            .forward(&batch_tensor)
-            .map_err(|e| CellposeError::Inference(e.to_string()))?;
-
-        let pred_f32 = if model_dtype != candle_core::DType::F32 {
-            pred.to_dtype(candle_core::DType::F32)
-                .map_err(|e| CellposeError::Model(e.to_string()))?
-        } else {
-            pred
-        };
-
-        let pred_data: Vec<f32> = pred_f32
-            .flatten_all()
-            .map_err(|e| CellposeError::Model(e.to_string()))?
-            .to_vec1()
-            .map_err(|e| CellposeError::Model(e.to_string()))?;
         let pred_arr =
             ndarray::Array4::from_shape_vec((total_tiles, nout, tile_h, tile_w), pred_data)
                 .map_err(|e| CellposeError::Shape(e.to_string()))?;
 
         // Scatter tile outputs back per image and average_tiles
-        let niter = auto_niter(params.niter, rescale);
+        let niter = auto_niter(params, rescale);
         let candle_device = self.device.try_to_candle()?;
 
         let mut tile_offset = 0usize;
@@ -1107,7 +1165,7 @@ impl CellposeModel {
                         params.max_size_fraction,
                         &candle_device,
                     )?;
-                    Some(result.masks)
+                    Some(resize_labels_2d(&result.masks, ly, lx))
                 }
             } else {
                 None
@@ -1149,8 +1207,10 @@ impl CellposeModel {
     /// `do_3D=False`: run the 2D network independently on each z-plane, then
     /// stitch 2D masks across planes.
     pub fn eval_stitch_stack(&self, img: &ArrayD<f32>, params: &EvalParams) -> Result<EvalOutput> {
+        validate_eval_params(params)?;
         let mut img_conv =
             transforms::convert_image(img, params.channel_axis, params.z_axis, true)?;
+        ensure_not_empty(&img_conv)?;
         let shape = img_conv.shape();
         let (lz, ly, lx) = (shape[0], shape[1], shape[2]);
 
@@ -1225,7 +1285,7 @@ impl CellposeModel {
             (dp.clone(), cellprob.clone())
         };
 
-        let niter = auto_niter(params.niter, rescale);
+        let niter = auto_niter(params, rescale);
         let masks = if params.compute_masks {
             let (mask_dp, mask_cellprob, mask_ly, mask_lx) = if params.resample {
                 (&dp_out, &cellprob_out, ly, lx)
@@ -1233,7 +1293,7 @@ impl CellposeModel {
                 (&dp, &cellprob, ly_s, lx_s)
             };
 
-            let mut masks_3d = ndarray::Array3::<i32>::zeros((lz, mask_ly, mask_lx));
+            let mut masks_3d = ndarray::Array3::<i32>::zeros((lz, ly, lx));
             for z in 0..lz {
                 let dp_slice =
                     Array3::<f32>::from_shape_fn((2, mask_ly, mask_lx), |(c, yi, xi)| {
@@ -1247,10 +1307,13 @@ impl CellposeModel {
                     niter,
                     params.cellprob_threshold,
                     params.flow_threshold,
-                    min_size0,
+                    -1,
                     params.max_size_fraction,
                 )?;
-                masks_3d.slice_mut(s![z, .., ..]).assign(&result.masks);
+                // Python fills holes in every plane before stitching.
+                let plane = resize_labels_2d(&result.masks, ly, lx);
+                let plane = utils::fill_holes_and_remove_small_masks(&plane, min_size0);
+                masks_3d.slice_mut(s![z, .., ..]).assign(&plane);
             }
             finish_stitch_masks(&masks_3d, params.stitch_threshold, params.min_size).into_dyn()
         } else {
@@ -1275,9 +1338,11 @@ impl CellposeModel {
 
     /// Run segmentation on a 3D z-stack.
     pub fn eval_3d(&self, img: &ArrayD<f32>, params: &EvalParams) -> Result<EvalOutput> {
+        validate_eval_params(params)?;
         // Convert to Python's core/run_3D shape: (Lz, Ly, Lx, nchan).
         let mut img_conv =
             transforms::convert_image(img, params.channel_axis, params.z_axis, true)?;
+        ensure_not_empty(&img_conv)?;
         let shape = img_conv.shape();
         let (lz, ly, lx) = (shape[0], shape[1], shape[2]);
 
@@ -1319,7 +1384,7 @@ impl CellposeModel {
             img_stack = resize_stack_xy_channel_last(&img_stack, ly_s, lx_s);
         }
         if lz_s != lz {
-            img_stack = resize_stack_z_channel_last(&img_stack, lz_s);
+            img_stack = resize_axis_linear(&img_stack, 0, lz_s);
         }
 
         // Run 3D inference
@@ -1348,41 +1413,37 @@ impl CellposeModel {
             }
         }
 
-        if let Some(sigma) = params.flow3d_smooth {
-            if sigma.iter().any(|v| *v > 0.0) {
-                dp = gaussian_smooth_flows_3d(&dp, sigma);
-            }
-        }
-
-        let (dp_for_masks, cellprob_for_masks) =
+        let (mut dp_out, cellprob_out) =
             if params.resample && (lz_s != lz || ly_s != ly || lx_s != lx) {
                 (
                     resize_flows_3d_to_shape(&dp, lz, ly, lx),
                     resize_cellprob_3d_to_shape(&cellprob, lz, ly, lx),
                 )
             } else {
-                (dp.clone(), cellprob.clone())
+                (dp, cellprob)
             };
+        // Python smooths after resampling, so sigma is in output pixels.
+        if let Some(sigma) = params.flow3d_smooth {
+            if sigma.iter().any(|v| *v > 0.0) {
+                dp_out = gaussian_smooth_flows_3d(&dp_out, sigma);
+            }
+        }
         let masks = if params.compute_masks {
-            let niter = auto_niter(params.niter, rescale);
+            let niter = auto_niter(params, rescale);
             let result = dynamics::compute_masks_3d(
-                &dp_for_masks,
-                &cellprob_for_masks,
+                &dp_out,
+                &cellprob_out,
                 niter,
                 params.cellprob_threshold,
                 -1,
                 params.max_size_fraction,
             )?;
-            utils::fill_holes_and_remove_small_masks_3d(&result.masks, params.min_size).into_dyn()
+            let masks = resize_labels_3d(&result.masks, lz, ly, lx);
+            utils::fill_holes_and_remove_small_masks_3d(&masks, params.min_size).into_dyn()
         } else {
             ArrayD::<i32>::zeros(IxDyn(&[0]))
         };
 
-        let (dp_out, cellprob_out) = if params.resample {
-            (dp_for_masks, cellprob_for_masks)
-        } else {
-            (dp, cellprob)
-        };
         let flow_rgb = dx_to_circ_stack(&dp_out.slice(s![1..3, .., .., ..]).to_owned());
 
         Ok(EvalOutput {
@@ -1468,6 +1529,74 @@ impl Default for EvalParams {
     }
 }
 
+/// Reject values that would otherwise divide by zero or allocate without bound.
+fn validate_eval_params(params: &EvalParams) -> Result<()> {
+    let invalid = |what: &str| Err(CellposeError::Shape(what.to_owned()));
+    if params.batch_size == 0 {
+        return invalid("batch_size must be greater than zero");
+    }
+    if params.bsize == 0 {
+        return invalid("bsize must be greater than zero");
+    }
+    if !params.tile_overlap.is_finite() {
+        return invalid("tile_overlap must be finite");
+    }
+    if params
+        .anisotropy
+        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+    {
+        return invalid("anisotropy must be a positive number");
+    }
+    Ok(())
+}
+
+fn ensure_not_empty(img: &ArrayD<f32>) -> Result<()> {
+    if img.is_empty() {
+        return Err(CellposeError::Shape(format!(
+            "image is empty, shape {:?}",
+            img.shape()
+        )));
+    }
+    Ok(())
+}
+
+fn stack_planes<T: Clone>(
+    outputs: &[EvalOutput],
+    axis: usize,
+    field: impl Fn(&EvalOutput) -> &ArrayD<T>,
+) -> Result<ArrayD<T>> {
+    let views: Vec<_> = outputs.iter().map(|o| field(o).view()).collect();
+    ndarray::stack(ndarray::Axis(axis), &views).map_err(|e| CellposeError::Shape(e.to_string()))
+}
+
+/// Nearest-neighbour resize of labels back to the image size.
+fn resize_labels_2d(masks: &Array2<i32>, ly: usize, lx: usize) -> Array2<i32> {
+    let (h, w) = masks.dim();
+    if (h, w) == (ly, lx) || h == 0 || w == 0 {
+        return masks.clone();
+    }
+    Array2::from_shape_fn((ly, lx), |(y, x)| {
+        masks[[
+            transforms::nearest_index(y, h, ly),
+            transforms::nearest_index(x, w, lx),
+        ]]
+    })
+}
+
+fn resize_labels_3d(masks: &Array3<i32>, lz: usize, ly: usize, lx: usize) -> Array3<i32> {
+    let (d, h, w) = masks.dim();
+    if (d, h, w) == (lz, ly, lx) || d == 0 || h == 0 || w == 0 {
+        return masks.clone();
+    }
+    Array3::from_shape_fn((lz, ly, lx), |(z, y, x)| {
+        masks[[
+            transforms::nearest_index(z, d, lz),
+            transforms::nearest_index(y, h, ly),
+            transforms::nearest_index(x, w, lx),
+        ]]
+    })
+}
+
 fn effective_bsize(params: &EvalParams, model_family: ModelFamily) -> usize {
     if params.bsize == EvalParams::default().bsize {
         model_family.default_bsize()
@@ -1504,9 +1633,11 @@ fn scaled_len(len: usize, scale: f32) -> usize {
     ((len as f32) * scale).max(1.0) as usize
 }
 
-fn auto_niter(niter: Option<usize>, image_scaling: f32) -> usize {
-    match niter {
+fn auto_niter(params: &EvalParams, image_scaling: f32) -> usize {
+    match params.niter {
         Some(n) if n > 0 => n,
+        // Without resampling, dynamics run at the network's own scale.
+        _ if !params.resample => 200,
         _ => (200.0 / image_scaling.max(f32::EPSILON)) as usize,
     }
 }
@@ -1531,6 +1662,9 @@ fn eval_batch_has_uniform_yx(imgs: &[ArrayD<f32>], channel_axis: Option<usize>) 
     let mut shape_yx: Option<(usize, usize)> = None;
     for img in imgs {
         let img_conv = transforms::convert_image(img, channel_axis, None, false)?;
+        if img_conv.ndim() != 3 || img_conv.is_empty() {
+            return Ok(false);
+        }
         let yx = (img_conv.shape()[0], img_conv.shape()[1]);
         if let Some(expected) = shape_yx {
             if yx != expected {
@@ -1698,26 +1832,32 @@ fn resize_stack_xy_channel_last(img: &Array4<f32>, new_h: usize, new_w: usize) -
     out
 }
 
-fn resize_stack_z_channel_last(img: &Array4<f32>, new_z: usize) -> Array4<f32> {
-    let (lz, ly, lx, nchan) = img.dim();
-    let mut out = Array4::<f32>::zeros((new_z, ly, lx, nchan));
-    for z in 0..new_z {
-        let src = if new_z == 1 {
-            0.0
-        } else {
-            z as f32 * (lz.saturating_sub(1)) as f32 / (new_z.saturating_sub(1)) as f32
-        };
-        let z0 = src.floor() as usize;
-        let z1 = (z0 + 1).min(lz - 1);
-        let t = src - z0 as f32;
-        for yi in 0..ly {
-            for xi in 0..lx {
-                for c in 0..nchan {
-                    out[[z, yi, xi, c]] =
-                        img[[z0, yi, xi, c]] * (1.0 - t) + img[[z1, yi, xi, c]] * t;
-                }
-            }
-        }
+/// Source planes and weight for half-pixel linear resizing, like OpenCV.
+fn linear_source(dst: usize, src_len: usize, dst_len: usize) -> (usize, usize, f32) {
+    let pos = ((dst as f64 + 0.5) * src_len as f64 / dst_len as f64 - 0.5)
+        .clamp(0.0, (src_len - 1) as f64);
+    let lower = pos.floor() as usize;
+    let upper = (lower + 1).min(src_len - 1);
+    (lower, upper, (pos - lower as f64) as f32)
+}
+
+/// Linearly resize one axis.
+fn resize_axis_linear<D: ndarray::Dimension + ndarray::RemoveAxis>(
+    arr: &ndarray::Array<f32, D>,
+    axis: usize,
+    new_len: usize,
+) -> ndarray::Array<f32, D> {
+    let axis = ndarray::Axis(axis);
+    let old_len = arr.len_of(axis);
+    let mut dim = arr.raw_dim();
+    dim[axis.index()] = new_len;
+    let mut out = ndarray::Array::<f32, D>::zeros(dim);
+    for (i, mut plane) in out.axis_iter_mut(axis).enumerate() {
+        let (lower, upper, t) = linear_source(i, old_len, new_len);
+        ndarray::Zip::from(&mut plane)
+            .and(arr.index_axis(axis, lower))
+            .and(arr.index_axis(axis, upper))
+            .for_each(|o, &a, &b| *o = a * (1.0 - t) + b * t);
     }
     out
 }
@@ -1737,7 +1877,7 @@ fn resize_flows_3d_to_shape(
             xy.slice_mut(s![c, z, .., ..]).assign(&resized);
         }
     }
-    resize_array4_axis1(&xy, new_z)
+    resize_axis_linear(&xy, 1, new_z)
 }
 
 fn resize_cellprob_3d_to_shape(
@@ -1753,51 +1893,7 @@ fn resize_cellprob_3d_to_shape(
             transforms::resize_image_2d(&cellprob.slice(s![z, .., ..]).to_owned(), new_h, new_w);
         xy.slice_mut(s![z, .., ..]).assign(&resized);
     }
-    resize_array3_axis0(&xy, new_z)
-}
-
-fn resize_array4_axis1(arr: &Array4<f32>, new_axis1: usize) -> Array4<f32> {
-    let (cmax, old, h, w) = arr.dim();
-    let mut out = Array4::<f32>::zeros((cmax, new_axis1, h, w));
-    for z in 0..new_axis1 {
-        let src = if new_axis1 == 1 {
-            0.0
-        } else {
-            z as f32 * (old.saturating_sub(1)) as f32 / (new_axis1.saturating_sub(1)) as f32
-        };
-        let z0 = src.floor() as usize;
-        let z1 = (z0 + 1).min(old - 1);
-        let t = src - z0 as f32;
-        for c in 0..cmax {
-            for y in 0..h {
-                for x in 0..w {
-                    out[[c, z, y, x]] = arr[[c, z0, y, x]] * (1.0 - t) + arr[[c, z1, y, x]] * t;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn resize_array3_axis0(arr: &Array3<f32>, new_axis0: usize) -> Array3<f32> {
-    let (old, h, w) = arr.dim();
-    let mut out = Array3::<f32>::zeros((new_axis0, h, w));
-    for z in 0..new_axis0 {
-        let src = if new_axis0 == 1 {
-            0.0
-        } else {
-            z as f32 * (old.saturating_sub(1)) as f32 / (new_axis0.saturating_sub(1)) as f32
-        };
-        let z0 = src.floor() as usize;
-        let z1 = (z0 + 1).min(old - 1);
-        let t = src - z0 as f32;
-        for y in 0..h {
-            for x in 0..w {
-                out[[z, y, x]] = arr[[z0, y, x]] * (1.0 - t) + arr[[z1, y, x]] * t;
-            }
-        }
-    }
-    out
+    resize_axis_linear(&xy, 0, new_z)
 }
 
 #[cfg(test)]
@@ -1822,9 +1918,15 @@ mod tests {
 
     #[test]
     fn auto_niter_matches_python_scaling() {
-        assert_eq!(auto_niter(None, 2.0), 100);
-        assert_eq!(auto_niter(Some(0), 0.5), 400);
-        assert_eq!(auto_niter(Some(123), 2.0), 123);
+        let with_niter = |niter, resample| EvalParams {
+            niter,
+            resample,
+            ..Default::default()
+        };
+        assert_eq!(auto_niter(&with_niter(None, true), 2.0), 100);
+        assert_eq!(auto_niter(&with_niter(Some(0), true), 0.5), 400);
+        assert_eq!(auto_niter(&with_niter(Some(123), true), 2.0), 123);
+        assert_eq!(auto_niter(&with_niter(None, false), 2.0), 200);
     }
 
     #[test]
@@ -2102,5 +2204,55 @@ mod tests {
         assert_eq!(stitch_plane_min_size(0.0, 2, 15), 15);
         assert_eq!(stitch_plane_min_size(0.25, 1, 15), 15);
         assert_eq!(stitch_plane_min_size(0.25, 2, 15), -1);
+    }
+
+    #[test]
+    fn z_resizing_uses_half_pixel_centres() {
+        let arr = Array3::from_shape_fn((4, 1, 1), |(z, _, _)| z as f32);
+        let get = |n: usize| {
+            super::resize_axis_linear(&arr, 0, n)
+                .into_raw_vec_and_offset()
+                .0
+        };
+        assert_eq!(get(1), [1.5]);
+        assert_eq!(get(2), [0.5, 2.5]);
+        assert_eq!(get(8), [0.0, 0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.0]);
+    }
+
+    #[test]
+    fn labels_are_resized_back_to_the_image() {
+        let masks = ndarray::Array2::from_shape_vec((2, 2), vec![1, 2, 3, 4]).unwrap();
+        let big = super::resize_labels_2d(&masks, 4, 5);
+        assert_eq!(big.dim(), (4, 5));
+        assert_eq!(
+            (big[[0, 0]], big[[0, 4]], big[[3, 0]], big[[3, 4]]),
+            (1, 2, 3, 4)
+        );
+    }
+
+    #[test]
+    fn invalid_eval_params_are_rejected() {
+        let ok = EvalParams::default();
+        assert!(super::validate_eval_params(&ok).is_ok());
+        for bad in [
+            EvalParams {
+                batch_size: 0,
+                ..ok.clone()
+            },
+            EvalParams {
+                bsize: 0,
+                ..ok.clone()
+            },
+            EvalParams {
+                tile_overlap: f64::NAN,
+                ..ok.clone()
+            },
+            EvalParams {
+                anisotropy: Some(0.0),
+                ..ok.clone()
+            },
+        ] {
+            assert!(super::validate_eval_params(&bad).is_err());
+        }
     }
 }

@@ -598,13 +598,26 @@ impl TrainableEncoder {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_skips(x, &[])
+    }
+
+    /// `skip[block][sample]` makes a sample bypass a block; missing blocks run.
+    fn forward_with_skips(&self, x: &Tensor, skip: &[Vec<bool>]) -> Result<Tensor> {
         let mut x = self
             .patch_embed
             .forward(x)?
             .permute((0, 2, 3, 1))?
             .broadcast_add(&self.pos_embed)?;
-        for block in &self.blocks {
-            x = block.forward(&x)?;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let skip = skip.get(i).map(Vec::as_slice).unwrap_or_default();
+            if !skip.contains(&true) {
+                x = block.forward(&x)?;
+            } else if skip.contains(&false) {
+                let mask: Vec<f32> = skip.iter().map(|&s| f32::from(u8::from(s))).collect();
+                let mask = Tensor::from_vec(mask, (skip.len(), 1, 1, 1), x.device())?;
+                let keep = mask.affine(-1.0, 1.0)?;
+                x = (x.broadcast_mul(&mask)? + block.forward(&x)?.broadcast_mul(&keep)?)?;
+            }
         }
         let x = x.permute((0, 3, 1, 2))?.contiguous()?;
         let x = self
@@ -872,6 +885,19 @@ impl Transformer {
         }
 
         Ok((x1, style))
+    }
+
+    /// Forward pass with stochastic depth, as Python uses while training.
+    ///
+    /// `skip` holds one entry per encoder block, telling for every sample
+    /// whether it bypasses that block.
+    pub fn forward_with_skips(&self, x: &Tensor, skip: &[Vec<bool>]) -> Result<Tensor> {
+        let Encoder::Trainable(encoder) = &self.encoder else {
+            candle_core::bail!("layer dropout needs a model loaded for training");
+        };
+        self.out
+            .forward(&encoder.forward_with_skips(x, skip)?)?
+            .conv_transpose2d(&self.w2, 0, 0, self.config.ps, 1)
     }
 
     /// Get the device this model lives on.
@@ -1550,11 +1576,19 @@ pub fn load_model_for_training(
 }
 
 /// Variables to optimize: everything except the parameters Python creates with
-/// `requires_grad=False`.
+/// `requires_grad=False` and the patch embedding, which it uses detached.
 pub fn trainable_vars(var_map: &candle_nn::VarMap) -> Vec<candle_core::Var> {
     let vars = var_map.data().lock().unwrap_or_else(|e| e.into_inner());
     vars.iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "W2" | "diam_labels" | "diam_mean"))
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "W2" | "diam_labels"
+                    | "diam_mean"
+                    | "encoder.patch_embed.proj.weight"
+                    | "encoder.patch_embed.proj.bias"
+            )
+        })
         .map(|(_, var)| var.clone())
         .collect()
 }
@@ -2325,7 +2359,7 @@ mod tests {
         assert_eq!(got.to_vec1::<f32>().unwrap(), want.data);
         let total = vars.len();
         drop(vars);
-        assert_eq!(trainable_vars(&var_map).len(), total - 3);
+        assert_eq!(trainable_vars(&var_map).len(), total - 5);
     }
 
     #[test]
@@ -2390,6 +2424,17 @@ mod tests {
         let got = encoder.forward(&x).unwrap();
         let diff = (&got - &want).unwrap().abs().unwrap().max_all().unwrap();
         assert!(diff.to_scalar::<f32>().unwrap() < 1e-4);
+
+        // Skipping both blocks for one sample leaves the other unchanged.
+        let skips = vec![vec![true, false]; 2];
+        let skipped = encoder.forward_with_skips(&x, &skips).unwrap();
+        let sample_diff = |i: usize| {
+            let a = skipped.get(i).unwrap();
+            let diff = (a - got.get(i).unwrap()).unwrap().abs().unwrap();
+            diff.max_all().unwrap().to_scalar::<f32>().unwrap()
+        };
+        assert!(sample_diff(0) > 1e-3);
+        assert!(sample_diff(1) < 1e-6);
 
         // The fixed W2 deconvolution sits between the encoder and the loss.
         let w2 = values(&Shape::from((out, 1, ps, ps)), 1.0);
