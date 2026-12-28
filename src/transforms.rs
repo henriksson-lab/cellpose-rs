@@ -1519,17 +1519,17 @@ fn resize_nearest_2d(img: &Array2<f32>, new_h: usize, new_w: usize) -> Array2<f3
     if h == new_h && w == new_w {
         return img.clone();
     }
-    let scale_y = h as f64 / new_h as f64;
-    let scale_x = w as f64 / new_w as f64;
+    if img.is_empty() {
+        return Array2::zeros((new_h, new_w));
+    }
     Array2::from_shape_fn((new_h, new_w), |(yi, xi)| {
-        let sy = ((yi as f64 + 0.5) * scale_y - 0.5)
-            .round()
-            .clamp(0.0, (h - 1) as f64) as usize;
-        let sx = ((xi as f64 + 0.5) * scale_x - 0.5)
-            .round()
-            .clamp(0.0, (w - 1) as f64) as usize;
-        img[[sy, sx]]
+        img[[nearest_index(yi, h, new_h), nearest_index(xi, w, new_w)]]
     })
+}
+
+/// Source index used by `cv2.resize(..., interpolation=cv2.INTER_NEAREST)`.
+pub(crate) fn nearest_index(dst: usize, src_len: usize, dst_len: usize) -> usize {
+    (dst * src_len / dst_len).min(src_len - 1)
 }
 
 fn rotate_label_flows(
