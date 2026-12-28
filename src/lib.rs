@@ -8,6 +8,8 @@ pub mod core;
 pub mod dynamics;
 pub mod models;
 pub mod network;
+#[doc(hidden)]
+pub mod pickle;
 pub mod plot;
 pub mod utils;
 

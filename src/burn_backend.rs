@@ -2456,7 +2456,11 @@ mod tests {
     fn fake_cpdino_core_weights(family: ModelFamily) -> HashMap<String, OwnedCheckpointTensor> {
         let embed_dim = family.embed_dim();
         let mut tensors = HashMap::new();
-        for name in cp_dino_core_weight_names() {
+        let patch_norm = [
+            "encoder.patch_embed.norm.weight".to_owned(),
+            "encoder.patch_embed.norm.bias".to_owned(),
+        ];
+        for name in cp_dino_core_weight_names().into_iter().chain(patch_norm) {
             let shape = match name.as_str() {
                 "encoder.cls_token" => vec![1, 1, embed_dim],
                 "encoder.storage_tokens" => vec![1, 4, embed_dim],

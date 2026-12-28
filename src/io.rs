@@ -2,6 +2,7 @@
 //!
 //! Port of cellpose/io.py
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use ndarray::{concatenate, s, Array2, Array3, ArrayD, Axis, IxDyn};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{CellposeError, Result};
+use crate::pickle;
 use crate::plot;
 use crate::transforms;
 
@@ -156,7 +158,12 @@ pub fn add_model(filename: &Path) -> Result<()> {
     let model_dir = crate::network::default_model_dir();
     fs::create_dir_all(&model_dir)?;
     let dest = model_dir.join(fname);
-    if filename != dest {
+    // Copying a file onto itself would truncate it.
+    let same_file = match (filename.canonicalize(), dest.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => filename == dest,
+    };
+    if !same_file {
         fs::copy(filename, &dest)?;
     }
 
@@ -174,11 +181,8 @@ pub fn add_model(filename: &Path) -> Result<()> {
 /// Write outlines to `base + "_cp_outlines.txt"` as comma-separated coordinates.
 pub fn outlines_to_text<T: std::fmt::Display>(base: &Path, outlines: &[Array2<T>]) -> Result<()> {
     let parent = base.parent().unwrap_or(Path::new(""));
-    let stem = base
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("outlines");
-    let path = parent.join(format!("{}_cp_outlines.txt", stem));
+    let stem = base.file_name().unwrap_or(OsStr::new("outlines"));
+    let path = parent.join(append_name(stem, "_cp_outlines.txt"));
     let mut file = File::create(path)?;
     for outline in outlines {
         let mut first = true;
@@ -298,7 +302,11 @@ pub fn load_dax(filename: &Path) -> Result<ArrayD<f32>> {
 
     let mut bytes = Vec::new();
     File::open(filename)?.read_to_end(&mut bytes)?;
-    let expected = number_frames * image_height * image_width * 2;
+    let expected = number_frames
+        .checked_mul(image_height)
+        .and_then(|n| n.checked_mul(image_width))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| CellposeError::Image("dax dimensions are too large".into()))?;
     if bytes.len() < expected {
         return Err(CellposeError::Image(format!(
             "dax file too short: expected {} bytes, got {}",
@@ -307,7 +315,7 @@ pub fn load_dax(filename: &Path) -> Result<ArrayD<f32>> {
         )));
     }
 
-    let mut values = Vec::with_capacity(number_frames * image_height * image_width);
+    let mut values = Vec::with_capacity(expected / 2);
     for chunk in bytes[..expected].chunks_exact(2) {
         let value = if bigendian {
             u16::from_be_bytes([chunk[0], chunk[1]])
@@ -326,79 +334,173 @@ fn imread_standard(filename: &Path) -> Result<ArrayD<f32>> {
     dynamic_image_to_array(&img)
 }
 
-/// Read TIFF files, including multi-page stacks.
-fn imread_tiff(filename: &Path) -> Result<ArrayD<f32>> {
-    use std::fs::File;
-    use std::io::BufReader;
-    use tiff::decoder::Decoder;
+/// Largest TIFF page that will be decoded, in bytes.
+const MAX_TIFF_PAGE_BYTES: usize = 8 << 30;
 
+/// Read TIFF files, including multi-page stacks.
+///
+/// Planar pages are returned channels-first, and ImageJ or tifffile shape
+/// metadata is applied, matching what `tifffile` returns in Python.
+fn imread_tiff(filename: &Path) -> Result<ArrayD<f32>> {
+    use std::io::BufReader;
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
+    use tiff::tags::Tag;
+
+    let tiff_err =
+        |what: &str, e: tiff::TiffError| CellposeError::Image(format!("TIFF {what} error: {e}"));
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = MAX_TIFF_PAGE_BYTES;
+    limits.intermediate_buffer_size = MAX_TIFF_PAGE_BYTES;
+    // ImageDescription can hold large OME-XML documents.
+    limits.ifd_value_size = 256 << 20;
     let file = File::open(filename)?;
     let mut decoder = Decoder::new(BufReader::new(file))
-        .map_err(|e| CellposeError::Image(format!("TIFF decode error: {}", e)))?;
+        .map_err(|e| tiff_err("decode", e))?
+        .with_limits(limits);
+    let description = decoder
+        .get_tag_ascii_string(Tag::ImageDescription)
+        .unwrap_or_default();
 
-    let mut pages: Vec<Vec<f32>> = Vec::new();
-    let mut page_shape: Option<(usize, usize, usize)> = None;
+    let mut data: Vec<f32> = Vec::new();
+    let mut n_pages = 0usize;
+    let mut page_shape: Option<Vec<usize>> = None;
 
     loop {
         let (width, height) = decoder
             .dimensions()
-            .map_err(|e| CellposeError::Image(format!("TIFF dimensions error: {}", e)))?;
-        let w = width as usize;
-        let h = height as usize;
+            .map_err(|e| tiff_err("dimensions", e))?;
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 {
+            return Err(CellposeError::Image("TIFF page is empty".into()));
+        }
 
-        let result = decoder
-            .read_image()
-            .map_err(|e| CellposeError::Image(format!("TIFF read error: {}", e)))?;
+        let mut result = DecodingResult::U8(Vec::new());
+        let layout = decoder
+            .read_image_to_buffer(&mut result)
+            .map_err(|e| tiff_err("read", e))?;
+        if result.as_buffer(0).as_bytes().len() < layout.complete_len {
+            return Err(CellposeError::Image("TIFF page is too large".into()));
+        }
+        // The decoder inverts these pages, but Python keeps the stored values.
+        let white_is_zero = decoder
+            .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+            .map_err(|e| tiff_err("tag", e))?
+            == Some(0);
 
-        let float_data: Vec<f32> = match result {
-            tiff::decoder::DecodingResult::U8(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::U16(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::U32(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::F32(data) => data,
-            tiff::decoder::DecodingResult::F64(data) => data.iter().map(|&v| v as f32).collect(),
-            _ => {
-                return Err(CellposeError::Image("Unsupported TIFF pixel format".into()));
-            }
+        let start = data.len();
+        macro_rules! extend {
+            ($values:expr) => {
+                data.extend($values.into_iter().map(|v| v as f32))
+            };
+            ($values:expr, $max:expr) => {
+                if white_is_zero {
+                    data.extend($values.into_iter().map(|v| ($max - v) as f32))
+                } else {
+                    data.extend($values.into_iter().map(|v| v as f32))
+                }
+            };
+        }
+        match result {
+            DecodingResult::U8(v) => extend!(v, u8::MAX),
+            DecodingResult::U16(v) => extend!(v, u16::MAX),
+            DecodingResult::U32(v) => extend!(v, u32::MAX),
+            DecodingResult::U64(v) => extend!(v, u64::MAX),
+            DecodingResult::F32(v) => extend!(v, 1.0),
+            DecodingResult::F64(v) => extend!(v, 1.0),
+            DecodingResult::I8(v) => extend!(v),
+            DecodingResult::I16(v) => extend!(v),
+            DecodingResult::I32(v) => extend!(v),
+            DecodingResult::I64(v) => extend!(v),
+            _ => return Err(CellposeError::Image("Unsupported TIFF pixel format".into())),
+        }
+
+        let page_len = data.len() - start;
+        let samples = page_len / (w * h);
+        if samples == 0 || samples * w * h != page_len {
+            return Err(CellposeError::Image(format!(
+                "TIFF page holds {page_len} values, which does not fit {h} x {w} pixels"
+            )));
+        }
+        let shape = if samples == 1 {
+            vec![h, w]
+        } else if layout.planes > 1 {
+            vec![samples, h, w]
+        } else {
+            vec![h, w, samples]
         };
-
-        let pixels_per_page = w * h;
-        let samples = float_data.len() / pixels_per_page;
-
-        match page_shape {
-            Some((ph, pw, ps)) if ph != h || pw != w || ps != samples => {
+        match &page_shape {
+            Some(expected) if *expected != shape => {
                 return Err(CellposeError::Image(format!(
-                    "TIFF pages have inconsistent shapes: expected ({ph}, {pw}, {ps}), got ({h}, {w}, {samples})"
+                    "TIFF pages have inconsistent shapes: expected {expected:?}, got {shape:?}"
                 )));
             }
-            None => page_shape = Some((h, w, samples)),
-            _ => {}
+            Some(_) => {}
+            None => page_shape = Some(shape),
         }
-        pages.push(float_data);
+        n_pages += 1;
 
-        if decoder.next_image().is_err() {
+        if !decoder.more_images() {
             break;
         }
+        decoder
+            .next_image()
+            .map_err(|e| tiff_err("page directory", e))?;
     }
 
-    let Some((h, w, samples)) = page_shape else {
-        return Err(CellposeError::Image("Empty TIFF file".into()));
+    let page_shape = page_shape.unwrap_or_default();
+    let shape = tiff_series_shape(&description, n_pages, &page_shape).unwrap_or_else(|| {
+        let mut shape = page_shape.clone();
+        if n_pages > 1 {
+            shape.insert(0, n_pages);
+        }
+        shape
+    });
+    ArrayD::from_shape_vec(IxDyn(&shape), data).map_err(|e| CellposeError::Shape(e.to_string()))
+}
+
+/// Full array shape recorded by tifffile or ImageJ in the first page.
+///
+/// Returns `None` when there is no such metadata or it does not fit the pages.
+fn tiff_series_shape(
+    description: &str,
+    n_pages: usize,
+    page_shape: &[usize],
+) -> Option<Vec<usize>> {
+    let page_len: usize = page_shape.iter().product();
+    let product = |dims: &[usize]| {
+        dims.iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
     };
-    match (pages.len(), samples) {
-        (1, 1) => ArrayD::from_shape_vec(IxDyn(&[h, w]), pages.remove(0))
-            .map_err(|e| CellposeError::Shape(e.to_string())),
-        (1, _) => ArrayD::from_shape_vec(IxDyn(&[h, w, samples]), pages.remove(0))
-            .map_err(|e| CellposeError::Shape(e.to_string())),
-        (n, 1) => {
-            let data = pages.into_iter().flatten().collect();
-            ArrayD::from_shape_vec(IxDyn(&[n, h, w]), data)
-                .map_err(|e| CellposeError::Shape(e.to_string()))
-        }
-        (n, _) => {
-            let data = pages.into_iter().flatten().collect();
-            ArrayD::from_shape_vec(IxDyn(&[n, h, w, samples]), data)
-                .map_err(|e| CellposeError::Shape(e.to_string()))
-        }
+
+    if let Some(rest) = description.trim().strip_prefix('{') {
+        // tifffile: {"shape": [6, 2, 64, 64], ...}
+        let rest = rest.split_once("\"shape\":")?.1.trim_start();
+        let dims = rest.strip_prefix('[')?.split_once(']')?.0;
+        let dims = dims
+            .split(',')
+            .map(|dim| dim.trim().parse().ok())
+            .collect::<Option<Vec<usize>>>()?;
+        let total = page_len.checked_mul(n_pages)?;
+        return (dims.len() >= 2 && product(&dims) == Some(total)).then_some(dims);
     }
+
+    if description.starts_with("ImageJ=") {
+        let field = |name: &str| {
+            description
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+        };
+        // Pages are stored with channels varying fastest, then slices, frames.
+        let axes = [field("frames="), field("slices="), field("channels=")];
+        if product(&axes) != Some(n_pages) {
+            return None;
+        }
+        let mut shape: Vec<usize> = axes.into_iter().filter(|&dim| dim > 1).collect();
+        shape.extend(page_shape);
+        return Some(shape);
+    }
+    None
 }
 
 /// Read masks from a Cellpose `*_seg.npy` object dictionary.
@@ -408,368 +510,21 @@ fn imread_tiff(filename: &Path) -> Result<ArrayD<f32>> {
 fn imread_npy_masks(filename: &Path) -> Result<ArrayD<f32>> {
     let mut bytes = Vec::new();
     File::open(filename)?.read_to_end(&mut bytes)?;
-    let payload = npy_pickle_payload(&bytes)?;
-    read_masks_from_pickle(payload)
-}
-
-fn npy_pickle_payload(bytes: &[u8]) -> Result<&[u8]> {
-    if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
-        return Err(CellposeError::Image(
-            "ERROR: could not read masks from file, invalid .npy header".into(),
-        ));
-    }
-    let major = bytes[6];
-    let header_len;
-    let payload_start;
-    match major {
-        1 => {
-            header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-            payload_start = 10usize
-                .checked_add(header_len)
-                .ok_or_else(|| CellposeError::Image("invalid .npy header length".into()))?;
-        }
-        2 | 3 => {
-            if bytes.len() < 12 {
-                return Err(CellposeError::Image(
-                    "ERROR: could not read masks from file, truncated .npy header".into(),
-                ));
-            }
-            header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-            payload_start = 12usize
-                .checked_add(header_len)
-                .ok_or_else(|| CellposeError::Image("invalid .npy header length".into()))?;
-        }
-        _ => {
-            return Err(CellposeError::Image(format!(
-                "ERROR: could not read masks from file, unsupported .npy version {major}"
-            )));
-        }
-    }
-    if payload_start > bytes.len() {
-        return Err(CellposeError::Image(
-            "ERROR: could not read masks from file, truncated .npy payload".into(),
-        ));
-    }
-    Ok(&bytes[payload_start..])
-}
-
-fn read_masks_from_pickle(payload: &[u8]) -> Result<ArrayD<f32>> {
-    let key_end = find_pickle_string(payload, "masks").ok_or_else(|| {
-        CellposeError::Image("ERROR: could not read masks from file, missing masks key".into())
-    })?;
-    parse_pickle_ndarray(&payload[key_end..])
-        .map_err(|e| CellposeError::Image(format!("ERROR: could not read masks from file, {e}")))
-}
-
-fn find_pickle_string(payload: &[u8], needle: &str) -> Option<usize> {
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        if let Some((value, end)) = parse_pickle_string(payload, pos) {
-            if value == needle {
-                return Some(end);
-            }
-            pos = end;
-            continue;
-        }
-        pos += 1;
-    }
-    None
-}
-
-fn parse_pickle_ndarray(payload: &[u8]) -> std::result::Result<ArrayD<f32>, String> {
-    let shape_pos = find_subslice(payload, b"(K\x01").ok_or("missing ndarray shape")? + 3;
-    let (shape, shape_end) = parse_shape_tuple(payload, shape_pos)?;
-
-    let dtype = parse_pickle_ndarray_dtype(payload, shape_end);
-    let raw = parse_ndarray_raw_bytes(payload, shape_end).ok_or("missing ndarray data")?;
-
-    let len = shape
-        .iter()
-        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim));
-    let len = len.ok_or("ndarray shape is too large")?;
-    let dtype = dtype.unwrap_or_else(|| infer_mask_dtype(raw.len(), len));
-    let item_size = match dtype.as_str() {
-        "b1" | "u1" => 1,
-        "u2" => 2,
-        "u4" | "f4" => 4,
-        other => return Err(format!("unsupported masks dtype {other}")),
-    };
-    if raw.len() != len * item_size {
-        return Err(format!(
-            "masks data length {} does not match shape {:?} and dtype {}",
-            raw.len(),
-            shape,
-            dtype
-        ));
-    }
-
-    let mut values = Vec::with_capacity(len);
-    match dtype.as_str() {
-        "b1" | "u1" => values.extend(raw.iter().map(|&v| v as f32)),
-        "u2" => {
-            for chunk in raw.chunks_exact(2) {
-                values.push(u16::from_le_bytes([chunk[0], chunk[1]]) as f32);
-            }
-        }
-        "u4" => {
-            for chunk in raw.chunks_exact(4) {
-                values.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32);
-            }
-        }
-        "f4" => {
-            for chunk in raw.chunks_exact(4) {
-                values.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-        }
-        _ => unreachable!(),
-    }
-
-    ArrayD::from_shape_vec(IxDyn(&shape), values).map_err(|e| e.to_string())
-}
-
-fn parse_pickle_ndarray_dtype(payload: &[u8], start: usize) -> Option<String> {
-    let dtype_marker = b"cnumpy\ndtype\n";
-    if let Some(dtype_pos) = find_subslice(&payload[start..], dtype_marker) {
-        let dtype_pos = start + dtype_pos + dtype_marker.len();
-        if let Some((dtype, _)) = parse_pickle_string(payload, dtype_pos) {
-            return Some(dtype);
-        }
-    }
-
-    let mut pos = start;
-    while pos < payload.len() {
-        if let Some((value, end)) = parse_pickle_string(payload, pos) {
-            if matches!(value.as_str(), "b1" | "u1" | "u2" | "u4" | "f4") {
-                return Some(value);
-            }
-            pos = end;
-            continue;
-        }
-        if matches!(payload[pos], b'C' | b'B' | 0x8e | 0x96) {
-            break;
-        }
-        pos += 1;
-    }
-    None
-}
-
-fn infer_mask_dtype(raw_len: usize, len: usize) -> String {
-    if len > 0 && raw_len == len * 2 {
-        "u2".to_owned()
-    } else if len > 0 && raw_len == len * 4 {
-        "u4".to_owned()
-    } else {
-        "u1".to_owned()
-    }
-}
-
-fn parse_ndarray_raw_bytes(payload: &[u8], start: usize) -> Option<Vec<u8>> {
-    let raw_marker = b"c_codecs\nencode\n";
-    if let Some(raw_pos) = find_subslice(&payload[start..], raw_marker) {
-        let raw_pos = start + raw_pos + raw_marker.len();
-        return parse_latin1_binunicode_bytes(payload, raw_pos).map(|(raw, _)| raw);
-    }
-
-    let mut pos = start;
-    while pos < payload.len() {
-        if let Some((raw, end)) = parse_pickle_bytes(payload, pos) {
-            if !raw.is_empty() {
-                return Some(raw);
-            }
-            pos = end;
-            continue;
-        }
-        pos += 1;
-    }
-    None
-}
-
-fn parse_shape_tuple(
-    payload: &[u8],
-    mut pos: usize,
-) -> std::result::Result<(Vec<usize>, usize), String> {
-    if pos >= payload.len() {
-        return Err("truncated ndarray shape".into());
-    }
-    if payload[pos] == b')' {
-        return Ok((Vec::new(), pos + 1));
-    }
-    let mut shape = Vec::new();
-    if payload[pos] == b'(' {
-        pos += 1;
-        while pos < payload.len() && payload[pos] != b't' {
-            let (value, next) = parse_pickle_int(payload, pos)?;
-            shape.push(usize::try_from(value).map_err(|_| "negative ndarray dimension")?);
-            pos = next;
-        }
-        if pos >= payload.len() {
-            return Err("unterminated ndarray shape tuple".into());
-        }
-        return Ok((shape, pos + 1));
-    }
-
-    let (first, next) = parse_pickle_int(payload, pos)?;
-    shape.push(usize::try_from(first).map_err(|_| "negative ndarray dimension")?);
-    pos = next;
-    match payload.get(pos).copied() {
-        Some(0x85) => Ok((shape, pos + 1)),
-        _ => {
-            let (second, next) = parse_pickle_int(payload, pos)?;
-            shape.push(usize::try_from(second).map_err(|_| "negative ndarray dimension")?);
-            pos = next;
-            match payload.get(pos).copied() {
-                Some(0x86) => Ok((shape, pos + 1)),
-                _ => {
-                    let (third, next) = parse_pickle_int(payload, pos)?;
-                    shape.push(usize::try_from(third).map_err(|_| "negative ndarray dimension")?);
-                    pos = next;
-                    if payload.get(pos).copied() == Some(0x87) {
-                        Ok((shape, pos + 1))
-                    } else {
-                        Err("unsupported ndarray shape tuple".into())
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn parse_pickle_int(payload: &[u8], pos: usize) -> std::result::Result<(i32, usize), String> {
-    match payload.get(pos).copied() {
-        Some(b'K') => {
-            let value = *payload.get(pos + 1).ok_or("truncated BININT1")? as i32;
-            Ok((value, pos + 2))
-        }
-        Some(b'J') => {
-            if pos + 5 > payload.len() {
-                return Err("truncated BININT".into());
-            }
-            Ok((
-                i32::from_le_bytes([
-                    payload[pos + 1],
-                    payload[pos + 2],
-                    payload[pos + 3],
-                    payload[pos + 4],
-                ]),
-                pos + 5,
-            ))
-        }
-        Some(op) => Err(format!("expected pickle integer opcode, got 0x{op:02x}")),
-        None => Err("truncated pickle integer".into()),
-    }
-}
-
-fn parse_pickle_string(payload: &[u8], pos: usize) -> Option<(String, usize)> {
-    match payload.get(pos).copied()? {
-        b'X' => parse_binunicode(payload, pos),
-        0x8c => parse_short_binunicode(payload, pos),
-        b'U' => parse_short_binstring(payload, pos),
-        _ => None,
-    }
-}
-
-fn parse_binunicode(payload: &[u8], pos: usize) -> Option<(String, usize)> {
-    if pos + 5 > payload.len() {
-        return None;
-    }
-    debug_assert_eq!(payload.get(pos).copied(), Some(b'X'));
-    let len = u32::from_le_bytes([
-        payload[pos + 1],
-        payload[pos + 2],
-        payload[pos + 3],
-        payload[pos + 4],
-    ]) as usize;
-    let start = pos + 5;
-    let end = start.checked_add(len)?;
-    let raw = payload.get(start..end)?;
-    Some((std::str::from_utf8(raw).ok()?.to_owned(), end))
-}
-
-fn parse_short_binunicode(payload: &[u8], pos: usize) -> Option<(String, usize)> {
-    if pos + 2 > payload.len() {
-        return None;
-    }
-    debug_assert_eq!(payload.get(pos).copied(), Some(0x8c));
-    let len = payload[pos + 1] as usize;
-    let start = pos + 2;
-    let end = start.checked_add(len)?;
-    let raw = payload.get(start..end)?;
-    Some((std::str::from_utf8(raw).ok()?.to_owned(), end))
-}
-
-fn parse_short_binstring(payload: &[u8], pos: usize) -> Option<(String, usize)> {
-    if pos + 2 > payload.len() {
-        return None;
-    }
-    debug_assert_eq!(payload.get(pos).copied(), Some(b'U'));
-    let len = payload[pos + 1] as usize;
-    let start = pos + 2;
-    let end = start.checked_add(len)?;
-    let raw = payload.get(start..end)?;
-    Some(String::from_utf8_lossy(raw).into_owned()).map(|value| (value, end))
-}
-
-fn parse_pickle_bytes(payload: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
-    match payload.get(pos).copied()? {
-        b'C' => {
-            let len = *payload.get(pos + 1)? as usize;
-            let start = pos + 2;
-            let end = start.checked_add(len)?;
-            Some((payload.get(start..end)?.to_vec(), end))
-        }
-        b'B' => {
-            if pos + 5 > payload.len() {
-                return None;
-            }
-            let len = u32::from_le_bytes([
-                payload[pos + 1],
-                payload[pos + 2],
-                payload[pos + 3],
-                payload[pos + 4],
-            ]) as usize;
-            let start = pos + 5;
-            let end = start.checked_add(len)?;
-            Some((payload.get(start..end)?.to_vec(), end))
-        }
-        0x8e | 0x96 => {
-            if pos + 9 > payload.len() {
-                return None;
-            }
-            let len = u64::from_le_bytes([
-                payload[pos + 1],
-                payload[pos + 2],
-                payload[pos + 3],
-                payload[pos + 4],
-                payload[pos + 5],
-                payload[pos + 6],
-                payload[pos + 7],
-                payload[pos + 8],
-            ]) as usize;
-            let start = pos + 9;
-            let end = start.checked_add(len)?;
-            Some((payload.get(start..end)?.to_vec(), end))
-        }
-        _ => None,
-    }
-}
-
-fn parse_latin1_binunicode_bytes(payload: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
-    let (value, end) = parse_pickle_string(payload, pos)?;
-    let mut bytes = Vec::with_capacity(value.len());
-    for ch in value.chars() {
-        let code = ch as u32;
-        if code > u8::MAX as u32 {
-            return None;
-        }
-        bytes.push(code as u8);
-    }
-    Some((bytes, end))
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let error =
+        |e: String| CellposeError::Image(format!("ERROR: could not read masks from file, {e}"));
+    let masks = pickle::read_object_npy(&bytes)?
+        .get("masks")
+        .ok_or_else(|| error("missing masks key".into()))?;
+    let array = masks
+        .to_array()
+        .unwrap_or_else(|| Err("masks are not an array".into()))
+        .map_err(error)?;
+    let values = array.to_f64().map_err(error)?;
+    ArrayD::from_shape_vec(
+        IxDyn(&array.shape),
+        values.into_iter().map(|v| v as f32).collect(),
+    )
+    .map_err(|e| CellposeError::Shape(e.to_string()))
 }
 
 /// Convert a DynamicImage to an f32 ndarray.
@@ -1050,6 +805,34 @@ fn imsave_tiff(filename: &Path, arr: &ArrayD<f32>) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Save integer labels as a 16-bit (or, for many labels, 32-bit) TIFF stack.
+fn save_label_tiff(filename: &Path, masks: &ArrayD<f32>) -> Result<()> {
+    use std::io::BufWriter;
+    use tiff::encoder::{colortype, TiffEncoder};
+
+    let shape = masks.shape();
+    let (h, w) = mask_yx(masks)?;
+    let n_pages: usize = shape[..shape.len() - 2].iter().product();
+    let pages = masks
+        .view()
+        .into_shape_with_order((n_pages, h, w))
+        .map_err(|e| CellposeError::Shape(e.to_string()))?;
+    let wide = masks.iter().any(|&v| v >= 65536.0);
+    let mut encoder = TiffEncoder::new(BufWriter::new(File::create(filename)?))
+        .map_err(|e| CellposeError::Image(format!("TIFF encode error: {e}")))?;
+    for page in pages.outer_iter() {
+        if wide {
+            let data: Vec<u32> = page.iter().map(|&v| v as u32).collect();
+            encoder.write_image::<colortype::Gray32>(w as u32, h as u32, &data)
+        } else {
+            let data: Vec<u16> = page.iter().map(|&v| v as u16).collect();
+            encoder.write_image::<colortype::Gray16>(w as u32, h as u32, &data)
+        }
+        .map_err(|e| CellposeError::Image(format!("TIFF write error: {e}")))?;
+    }
     Ok(())
 }
 
@@ -1422,11 +1205,16 @@ fn strip_stem_suffix(path: &Path, suffix: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn with_stem_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let mut out = path.to_path_buf();
-    out.set_file_name(format!("{}{}", stem, suffix));
+/// Append text to a file name without requiring it to be valid UTF-8.
+fn append_name(name: &OsStr, suffix: &str) -> OsString {
+    let mut out = name.to_os_string();
+    out.push(suffix);
     out
+}
+
+fn with_stem_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let stem = path.file_name().unwrap_or_default();
+    path.with_file_name(append_name(stem, suffix))
 }
 
 fn roi_zip_path(file_name: &Path) -> PathBuf {
@@ -1626,6 +1414,8 @@ pub fn save_masks(
         tif = true;
     }
 
+    // Bare file names have an empty parent, so resolve them first.
+    let filename = &std::path::absolute(filename)?;
     let save_dir = options.savedir.map(|p| p.to_path_buf()).unwrap_or_else(|| {
         if options.dir_above {
             filename
@@ -1640,10 +1430,7 @@ pub fn save_masks(
 
     check_dir(&save_dir)?;
 
-    let basename = filename
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
+    let basename = filename.file_stem().unwrap_or(OsStr::new("output"));
     let mask_dir = save_subdir_path(&save_dir, options.in_folders, "masks");
     let outline_dir = save_subdir_path(&save_dir, options.in_folders, "outlines");
     let txt_dir = save_subdir_path(&save_dir, options.in_folders, "txt_outlines");
@@ -1651,13 +1438,15 @@ pub fn save_masks(
     check_dir(&mask_dir)?;
 
     if png {
-        let out_path = mask_dir.join(format!("{}{}.png", basename, options.suffix));
+        let out_path = mask_dir.join(append_name(basename, &format!("{}.png", options.suffix)));
+        refuse_input_overwrite(filename, &out_path)?;
         imsave(&out_path, masks)?;
     }
 
     if tif {
-        let out_path = mask_dir.join(format!("{}{}.tif", basename, options.suffix));
-        imsave(&out_path, masks)?;
+        let out_path = mask_dir.join(append_name(basename, &format!("{}.tif", options.suffix)));
+        refuse_input_overwrite(filename, &out_path)?;
+        save_label_tiff(&out_path, masks)?;
     }
 
     if masks.ndim() < 3 && save_txt {
@@ -1685,7 +1474,10 @@ pub fn save_masks(
         })?;
         let out = outline_overlay(image, masks)?;
         imsave(
-            &outline_dir.join(format!("{}_outlines{}.png", basename, options.suffix)),
+            &outline_dir.join(append_name(
+                basename,
+                &format!("_outlines{}.png", options.suffix),
+            )),
             &out,
         )?;
     }
@@ -1694,19 +1486,25 @@ pub fn save_masks(
         check_dir(&flow_dir)?;
         if let Some(flow0) = flows.first() {
             imsave(
-                &flow_dir.join(format!("{}_flows{}.tif", basename, options.suffix)),
+                &flow_dir.join(append_name(
+                    basename,
+                    &format!("_flows{}.tif", options.suffix),
+                )),
                 flow0,
             )?;
         }
         if let Some(flow1) = flows.get(1) {
             imsave(
-                &flow_dir.join(format!("{}_dP{}.tif", basename, options.suffix)),
+                &flow_dir.join(append_name(basename, &format!("_dP{}.tif", options.suffix))),
                 flow1,
             )?;
         }
         if let Some(flow2) = flows.get(2) {
             imsave(
-                &flow_dir.join(format!("{}_cellprob{}.tif", basename, options.suffix)),
+                &flow_dir.join(append_name(
+                    basename,
+                    &format!("_cellprob{}.tif", options.suffix),
+                )),
                 flow2,
             )?;
         }
@@ -1724,7 +1522,10 @@ pub fn save_masks(
             masks,
             flow0,
             options.channels,
-            &save_dir.join(format!("{}_cp_output{}.png", basename, options.suffix)),
+            &save_dir.join(append_name(
+                basename,
+                &format!("_cp_output{}.png", options.suffix),
+            )),
         )?;
     }
 
@@ -1918,6 +1719,20 @@ enum SegValue {
     U8(ArrayD<f32>),
 }
 
+fn refuse_input_overwrite(input: &Path, output: &Path) -> Result<()> {
+    let same = match (input.canonicalize(), output.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same {
+        return Err(CellposeError::Image(format!(
+            "refusing to overwrite the input image {} with masks",
+            input.display()
+        )));
+    }
+    Ok(())
+}
+
 fn save_subdir_path(save_dir: &Path, in_folders: bool, name: &str) -> PathBuf {
     if in_folders {
         save_dir.join(name)
@@ -1941,6 +1756,7 @@ fn save_mpl_figure(
 ) -> Result<()> {
     let img_rgb = show_segmentation_image(images, channels)?;
     let masks_i32 = arrayd_to_i32_2d(masks)?;
+    check_image_matches_masks((img_rgb.dim().0, img_rgb.dim().1), masks_i32.dim())?;
     let outlines = crate::utils::masks_to_outlines(&masks_i32);
     let outline_rgb = predicted_outlines_image(&img_rgb, &outlines);
     let overlay_rgb = plot::mask_overlay(&img_rgb.mapv(|v| v as f32).into_dyn(), &masks_i32, None);
@@ -2229,11 +2045,21 @@ fn resize_nearest_yx(arr: &ArrayD<f32>, out_y: usize, out_x: usize) -> Result<Ar
     Ok(out)
 }
 
+fn check_image_matches_masks(image: (usize, usize), masks: (usize, usize)) -> Result<()> {
+    if image != masks {
+        return Err(CellposeError::Shape(format!(
+            "image size {image:?} does not match mask size {masks:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn outline_overlay(images: &ArrayD<f32>, masks: &ArrayD<f32>) -> Result<ArrayD<f32>> {
     let outlines = mask_outlines_label_array(masks)?;
     let (ly, lx) = mask_yx(masks)?;
     let mut img = transforms::normalize99(images, 1.0, 99.0);
     if img.ndim() == 2 {
+        check_image_matches_masks((img.shape()[0], img.shape()[1]), (ly, lx))?;
         let mut rgb = ArrayD::<f32>::zeros(IxDyn(&[ly, lx, 3]));
         for y in 0..ly {
             for x in 0..lx {
@@ -2265,6 +2091,7 @@ fn outline_overlay(images: &ArrayD<f32>, masks: &ArrayD<f32>) -> Result<ArrayD<f
             "save_outlines expects a 2D image or a 3-channel image".into(),
         ));
     }
+    check_image_matches_masks((img.shape()[0], img.shape()[1]), (ly, lx))?;
     for y in 0..ly {
         for x in 0..lx {
             if outlines[IxDyn(&[y, x])] > 0.0 {
@@ -2462,9 +2289,18 @@ impl PickleWriter {
     }
 
     fn string(&mut self, value: &str) {
-        self.bytes.push(b'X');
-        self.bytes
-            .extend_from_slice(&(value.len() as u32).to_le_bytes());
+        match u32::try_from(value.len()) {
+            Ok(len) => {
+                self.bytes.push(b'X');
+                self.bytes.extend_from_slice(&len.to_le_bytes());
+            }
+            Err(_) => {
+                // BINUNICODE8, which every Python 3 unpickler accepts.
+                self.bytes.push(0x8d);
+                self.bytes
+                    .extend_from_slice(&(value.len() as u64).to_le_bytes());
+            }
+        }
         self.bytes.extend_from_slice(value.as_bytes());
     }
 
@@ -2513,6 +2349,92 @@ mod tests {
     use super::*;
     use ndarray::ArrayD;
     use std::fs;
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tiff_layouts_match_tifffile() {
+        for (name, shape, first) in [
+            ("planar", &[3, 8, 6][..], 0.0),
+            ("hyperstack", &[3, 2, 8, 6], 0.0),
+            ("shaped", &[3, 2, 8, 6], 0.0),
+            ("white_is_zero", &[8, 6], 0.0),
+            ("signed", &[8, 6], -10.0),
+            ("pages", &[5, 8, 6], 0.0),
+        ] {
+            let img = imread(&fixture(&format!("tiff/{name}.tif"))).unwrap();
+            assert_eq!(img.shape(), shape, "{name}");
+            for (i, &v) in img.iter().enumerate() {
+                assert_eq!(v, first + i as f32, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_tiff_stack_is_an_error() {
+        let dir = test_dir("cellpose_test_cut_tiff");
+        let bytes = fs::read(fixture("tiff/pages.tif")).unwrap();
+        let path = dir.join("cut.tif");
+        // The last page's data ends the file; drop it and part of the rest.
+        fs::write(&path, &bytes[..bytes.len() * 3 / 5]).unwrap();
+        assert!(imread(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_saved_seg_masks_are_read() {
+        let masks = imread(&fixture("pickle/seg.npy")).unwrap();
+        assert_eq!(masks.shape(), &[300, 2]);
+        assert!(masks.iter().enumerate().all(|(i, &v)| v == i as f32));
+    }
+
+    #[test]
+    fn save_masks_writes_integer_tiffs_and_never_overwrites_the_input() {
+        let dir = test_dir("cellpose_test_save_masks_input");
+        let input = dir.join("img.tif");
+        let mut masks = ArrayD::<f32>::zeros(IxDyn(&[6, 6]));
+        masks[IxDyn(&[2, 2])] = 1.0;
+        imsave(&input, &masks).unwrap();
+        let before = fs::read(&input).unwrap();
+        let mut options = SaveMasksOptions {
+            png: false,
+            tif: true,
+            suffix: "",
+            ..Default::default()
+        };
+        assert!(save_masks(None, &masks, &[], &input, &options).is_err());
+        assert_eq!(fs::read(&input).unwrap(), before);
+
+        options.suffix = "_cp_masks";
+        save_masks(None, &masks, &[], &input, &options).unwrap();
+        let out = dir.join("img_cp_masks.tif");
+        assert_eq!(imread(&out).unwrap(), masks);
+        let mut decoder = tiff::decoder::Decoder::new(File::open(&out).unwrap()).unwrap();
+        assert_eq!(decoder.colortype().unwrap(), tiff::ColorType::Gray(16));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_images_with_the_wrong_size_are_errors() {
+        let masks = ArrayD::<f32>::ones(IxDyn(&[6, 6]));
+        for shape in [&[5, 6][..], &[5, 5, 3], &[4, 6, 6]] {
+            let image = ArrayD::<f32>::zeros(IxDyn(shape));
+            assert!(outline_overlay(&image, &masks).is_err());
+            let out = Path::new("unused.png");
+            assert!(save_mpl_figure(&image, &masks, &image, &[0, 0], out).is_err());
+        }
+    }
 
     #[test]
     fn test_get_image_files_empty_dir() {
@@ -2686,7 +2608,7 @@ mod tests {
 
     fn numpy_protocol4_seg_npy_bytes() -> &'static [u8] {
         &[
-            0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 0x01, 0x00, 0x76, 0x00, 0x7b, 0x27, 0x64, 0x65,
+            0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 0x01, 0x00, 0x73, 0x00, 0x7b, 0x27, 0x64, 0x65,
             0x73, 0x63, 0x72, 0x27, 0x3a, 0x20, 0x27, 0x7c, 0x4f, 0x27, 0x2c, 0x20, 0x27, 0x66,
             0x6f, 0x72, 0x74, 0x72, 0x61, 0x6e, 0x5f, 0x6f, 0x72, 0x64, 0x65, 0x72, 0x27, 0x3a,
             0x20, 0x46, 0x61, 0x6c, 0x73, 0x65, 0x2c, 0x20, 0x27, 0x73, 0x68, 0x61, 0x70, 0x65,

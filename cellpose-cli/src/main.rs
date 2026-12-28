@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use indicatif::{ProgressBar, ProgressStyle};
-use ndarray::{Array2, Array3};
+use ndarray::ArrayD;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Backend {
@@ -150,6 +150,7 @@ struct Cli {
     #[arg(
         long = "flow_threshold",
         alias = "flow-threshold",
+        allow_negative_numbers = true,
         default_value_t = 0.4
     )]
     flow_threshold: f32,
@@ -158,12 +159,18 @@ struct Cli {
     #[arg(
         long = "cellprob_threshold",
         alias = "cellprob-threshold",
+        allow_negative_numbers = true,
         default_value_t = 0.0
     )]
     cellprob_threshold: f32,
 
     /// Minimum mask size in pixels (-1 to disable). Default: 15
-    #[arg(long = "min_size", alias = "min-size", default_value_t = 15)]
+    #[arg(
+        long = "min_size",
+        alias = "min-size",
+        default_value_t = 15,
+        allow_negative_numbers = true
+    )]
     min_size: i32,
 
     /// Number of Euler-integration iterations (0 = auto-scale with diameter)
@@ -179,11 +186,11 @@ struct Cli {
     augment: bool,
 
     /// Inference batch size. Default: 8
-    #[arg(long = "batch_size", alias = "batch-size", default_value_t = 8)]
+    #[arg(long = "batch_size", alias = "batch-size", default_value_t = 8, value_parser = at_least_one)]
     batch_size: usize,
 
     /// Tile size in pixels. Default: 256
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 256, value_parser = at_least_one)]
     bsize: usize,
 
     /// Tile overlap fraction. Default: 0.1
@@ -354,6 +361,14 @@ struct Cli {
 }
 
 /// Rust snake_case equivalent of Python `cellpose.cli.get_arg_parser`.
+fn at_least_one(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".into()),
+        Ok(value) => Ok(value),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn get_arg_parser() -> clap::Command {
     Cli::command()
 }
@@ -504,21 +519,40 @@ fn parse_file_list(path: &Path) -> Result<FileListInputs, String> {
 fn parse_npy_file_list(path: &Path) -> Result<FileListInputs, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed to read file_list {}: {}", path.display(), e))?;
-    let payload = object_npy_pickle_payload(&bytes)
-        .ok_or_else(|| format!("{} is not a Python object .npy file", path.display()))?;
-
-    let train_files = extract_pickle_path_list(payload, "train_files")
-        .ok_or_else(|| format!("file_list {} has no train_files", path.display()))?;
-    let test_files = extract_pickle_path_list(payload, "test_files");
-    let train_probs = extract_pickle_float_list(payload, "train_probs");
-    let test_probs = extract_pickle_float_list(payload, "test_probs");
-    let compute_flows = extract_pickle_bool(payload, "compute_flows").unwrap_or(false);
+    let root = cellpose::pickle::read_object_npy(&bytes)
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    let field = |key: &str| root.get(key).filter(|value| !value.is_none());
+    let files = |key: &str| {
+        field(key)
+            .map(|value| {
+                value
+                    .to_path_list()
+                    .ok_or_else(|| format!("file_list {} has no usable {}", path.display(), key))
+            })
+            .transpose()
+    };
+    let probs = |key: &str| {
+        field(key)
+            .map(|value| {
+                value
+                    .to_f64_list()
+                    .ok_or_else(|| format!("file_list {} has non-numeric {}", path.display(), key))
+            })
+            .transpose()
+    };
+    let compute_flows = match field("compute_flows") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("file_list {} has invalid compute_flows", path.display()))?,
+        None => false,
+    };
 
     let out = FileListInputs {
-        train_files: train_files.into_iter().map(PathBuf::from).collect(),
-        test_files: test_files.map(|files| files.into_iter().map(PathBuf::from).collect()),
-        train_probs,
-        test_probs,
+        train_files: files("train_files")?
+            .ok_or_else(|| format!("file_list {} has no train_files", path.display()))?,
+        test_files: files("test_files")?,
+        train_probs: probs("train_probs")?,
+        test_probs: probs("test_probs")?,
         compute_flows,
     };
     if out.train_files.is_empty() {
@@ -539,272 +573,6 @@ fn parse_npy_file_list(path: &Path) -> Result<FileListInputs, String> {
         }
     }
     Ok(out)
-}
-
-fn object_npy_pickle_payload(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
-        return None;
-    }
-    let version_major = bytes[6];
-    let header_start;
-    let header_len;
-    if version_major == 1 {
-        header_start = 10usize;
-        header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    } else {
-        if bytes.len() < 12 {
-            return None;
-        }
-        header_start = 12usize;
-        header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    }
-    let payload_start = header_start.checked_add(header_len)?;
-    let header = std::str::from_utf8(bytes.get(header_start..payload_start)?).ok()?;
-    if !header.contains("'descr': '|O")
-        && !header.contains("\"descr\": \"|O")
-        && !header.contains("\"descr\":\"|O")
-    {
-        return None;
-    }
-    bytes.get(payload_start..)
-}
-
-fn extract_pickle_path_list(payload: &[u8], key: &str) -> Option<Vec<String>> {
-    let segment = pickle_value_segment(payload, key)?;
-    let strings = pickle_strings(segment);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < strings.len() {
-        if strings[i] == "pathlib"
-            && i + 2 < strings.len()
-            && (strings[i + 1].ends_with("Path") || strings[i + 1] == "PurePath")
-        {
-            let mut parts = Vec::new();
-            i += 2;
-            while i < strings.len() && !is_pickle_metadata_string(&strings[i]) {
-                parts.push(strings[i].clone());
-                i += 1;
-            }
-            if !parts.is_empty() {
-                out.push(join_pathlib_parts(&parts));
-            }
-            continue;
-        }
-        if !is_pickle_metadata_string(&strings[i]) {
-            out.push(strings[i].clone());
-        }
-        i += 1;
-    }
-    Some(out)
-}
-
-fn extract_pickle_float_list(payload: &[u8], key: &str) -> Option<Vec<f64>> {
-    let segment = pickle_value_segment(payload, key)?;
-    if let Some(bytes) = pickle_first_bytes_after_f8_dtype(segment) {
-        if bytes.len() % 8 == 0 {
-            let values = bytes
-                .chunks_exact(8)
-                .map(|chunk| {
-                    f64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ])
-                })
-                .collect();
-            return Some(values);
-        }
-    }
-    let values = pickle_binfloat_values(segment);
-    if values.is_empty() {
-        None
-    } else {
-        Some(values)
-    }
-}
-
-fn extract_pickle_bool(payload: &[u8], key: &str) -> Option<bool> {
-    let segment = pickle_value_segment(payload, key)?;
-    segment.iter().copied().find_map(|op| match op {
-        0x88 => Some(true),
-        0x89 => Some(false),
-        _ => None,
-    })
-}
-
-fn pickle_value_segment<'a>(payload: &'a [u8], key: &str) -> Option<&'a [u8]> {
-    let key_pos = find_pickle_unicode(payload, key)?;
-    let start = skip_pickle_unicode(payload, key_pos)?;
-    let end = [
-        "train_files",
-        "test_files",
-        "train_probs",
-        "test_probs",
-        "compute_flows",
-    ]
-    .iter()
-    .filter(|&&candidate| candidate != key)
-    .filter_map(|candidate| find_pickle_unicode_from(payload, candidate, start))
-    .min()
-    .unwrap_or(payload.len());
-    payload.get(start..end)
-}
-
-fn find_pickle_unicode(payload: &[u8], value: &str) -> Option<usize> {
-    find_pickle_unicode_from(payload, value, 0)
-}
-
-fn find_pickle_unicode_from(payload: &[u8], value: &str, start: usize) -> Option<usize> {
-    let bytes = value.as_bytes();
-    let mut i = start;
-    while i < payload.len() {
-        if payload[i] == 0x8c
-            && i + 1 < payload.len()
-            && payload[i + 1] as usize == bytes.len()
-            && payload.get(i + 2..i + 2 + bytes.len()) == Some(bytes)
-        {
-            return Some(i);
-        }
-        if payload[i] == 0x58
-            && i + 5 < payload.len()
-            && u32::from_le_bytes([
-                payload[i + 1],
-                payload[i + 2],
-                payload[i + 3],
-                payload[i + 4],
-            ]) as usize
-                == bytes.len()
-            && payload.get(i + 5..i + 5 + bytes.len()) == Some(bytes)
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn skip_pickle_unicode(payload: &[u8], pos: usize) -> Option<usize> {
-    match *payload.get(pos)? {
-        0x8c => Some(pos + 2 + *payload.get(pos + 1)? as usize),
-        0x58 => {
-            let len = u32::from_le_bytes([
-                *payload.get(pos + 1)?,
-                *payload.get(pos + 2)?,
-                *payload.get(pos + 3)?,
-                *payload.get(pos + 4)?,
-            ]) as usize;
-            Some(pos + 5 + len)
-        }
-        _ => None,
-    }
-}
-
-fn pickle_strings(segment: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < segment.len() {
-        match segment[i] {
-            0x8c if i + 1 < segment.len() => {
-                let len = segment[i + 1] as usize;
-                if let Some(bytes) = segment.get(i + 2..i + 2 + len) {
-                    if let Ok(s) = std::str::from_utf8(bytes) {
-                        out.push(s.to_string());
-                    }
-                }
-                i += 2 + len;
-            }
-            0x58 if i + 4 < segment.len() => {
-                let len = u32::from_le_bytes([
-                    segment[i + 1],
-                    segment[i + 2],
-                    segment[i + 3],
-                    segment[i + 4],
-                ]) as usize;
-                if let Some(bytes) = segment.get(i + 5..i + 5 + len) {
-                    if let Ok(s) = std::str::from_utf8(bytes) {
-                        out.push(s.to_string());
-                    }
-                }
-                i += 5 + len;
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
-fn pickle_binfloat_values(segment: &[u8]) -> Vec<f64> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i + 8 < segment.len() {
-        if segment[i] == b'G' {
-            out.push(f64::from_be_bytes([
-                segment[i + 1],
-                segment[i + 2],
-                segment[i + 3],
-                segment[i + 4],
-                segment[i + 5],
-                segment[i + 6],
-                segment[i + 7],
-                segment[i + 8],
-            ]));
-            i += 9;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn pickle_first_bytes_after_f8_dtype(segment: &[u8]) -> Option<&[u8]> {
-    let dtype_pos = find_pickle_unicode(segment, "f8")?;
-    let mut i = dtype_pos;
-    while i < segment.len() {
-        if segment[i] == b'C' && i + 1 < segment.len() {
-            let len = segment[i + 1] as usize;
-            return segment.get(i + 2..i + 2 + len);
-        }
-        if segment[i] == b'B' && i + 4 < segment.len() {
-            let len = u32::from_le_bytes([
-                segment[i + 1],
-                segment[i + 2],
-                segment[i + 3],
-                segment[i + 4],
-            ]) as usize;
-            return segment.get(i + 5..i + 5 + len);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_pickle_metadata_string(value: &str) -> bool {
-    matches!(
-        value,
-        "numpy"
-            | "numpy._core.multiarray"
-            | "numpy.core.multiarray"
-            | "_reconstruct"
-            | "ndarray"
-            | "dtype"
-            | "O8"
-            | "f8"
-            | "|"
-            | "<"
-            | "pathlib"
-            | "PosixPath"
-            | "WindowsPath"
-            | "PurePath"
-    )
-}
-
-fn join_pathlib_parts(parts: &[String]) -> String {
-    if parts.first().map(String::as_str) == Some("/") {
-        format!("/{}", parts[1..].join("/"))
-    } else if parts.len() >= 2 && parts[0].ends_with(':') {
-        format!("{}\\{}", parts[0], parts[1..].join("\\"))
-    } else {
-        parts.join(&std::path::MAIN_SEPARATOR.to_string())
-    }
 }
 
 fn resolve_pretrained_model_name(pretrained_model: &str) -> &str {
@@ -1280,16 +1048,19 @@ fn main() {
 
     // ── Process images ───────────────────────────────────────────────
     let mut total_cells = 0u64;
+    let mut failed_images = 0usize;
 
     for (idx, path) in image_files.iter().enumerate() {
         let fname = path.file_name().unwrap_or_default().to_string_lossy();
         eprintln!("[{}/{}] {}", idx + 1, image_files.len(), fname);
 
         // Read image
-        let img = match cellpose::io::imread(path) {
+        let volumetric = cli.do_3d || cli.stitch_threshold > 0.0;
+        let img = match read_image(path, volumetric, cli.channel_axis, cli.z_axis) {
             Ok(img) => img,
             Err(e) => {
                 eprintln!("  read error: {}", e);
+                failed_images += 1;
                 continue;
             }
         };
@@ -1310,6 +1081,9 @@ fn main() {
 
         let mut params_with_progress = params.clone();
         params_with_progress.progress = Some(progress_fn);
+        // `read_image` returns [Z, Y, X, C] or [Y, X, C].
+        params_with_progress.z_axis = volumetric.then_some(0);
+        params_with_progress.channel_axis = Some(img.ndim() - 1);
 
         // Run segmentation
         let t0 = Instant::now();
@@ -1327,45 +1101,23 @@ fn main() {
             Ok(o) => o,
             Err(e) => {
                 eprintln!("  segmentation error: {}", e);
+                failed_images += 1;
                 continue;
             }
         };
 
         let elapsed = t0.elapsed().as_secs_f64();
-        let n_cells = output.masks.iter().copied().max().unwrap_or(0);
+        let masks = if cli.exclude_on_edges {
+            exclude_edge_masks(output.masks)
+        } else {
+            output.masks
+        };
+        let n_cells = masks.iter().copied().max().unwrap_or(0);
         total_cells += n_cells as u64;
         eprintln!("  {} cells ({:.1}s)", n_cells, elapsed);
+        let mut save_failed = false;
 
-        // ── Get 2D masks for output ──────────────────────────────────
-        let is_3d = output.masks.ndim() == 3;
-        let masks_2d: Array2<i32> = if is_3d {
-            // For 3D, we save the full stack as TIFF; for 2D outputs take max-projection
-            let m3 = output
-                .masks
-                .clone()
-                .into_dimensionality::<ndarray::Ix3>()
-                .expect("3D mask should have 3 dimensions");
-            max_project_labels(&m3)
-        } else {
-            output
-                .masks
-                .clone()
-                .into_dimensionality::<ndarray::Ix2>()
-                .expect("2D mask should have 2 dimensions")
-        };
-
-        // Optionally exclude masks on edges
-        let masks_2d = if cli.exclude_on_edges {
-            exclude_edge_masks(&masks_2d)
-        } else {
-            masks_2d
-        };
-
-        let masks_for_save = if is_3d {
-            output.masks.mapv(|v| v as f32)
-        } else {
-            masks_2d.mapv(|v| v as f32).into_dyn()
-        };
+        let masks_for_save = masks.mapv(|v| v as f32);
         let flows_for_save = vec![
             output.flow_rgb.mapv(|v| v as f32),
             output.flows.clone(),
@@ -1377,6 +1129,7 @@ fn main() {
                 cellpose::io::masks_flows_to_seg(&img, &masks_for_save, &flows_for_save, path, None)
             {
                 eprintln!("    error saving _seg.npy: {}", e);
+                save_failed = true;
             }
         }
 
@@ -1414,20 +1167,32 @@ fn main() {
                         eprintln!("    saved Cellpose outputs");
                     }
                 }
-                Err(e) => eprintln!("    error saving Cellpose outputs: {}", e),
+                Err(e) => {
+                    eprintln!("    error saving Cellpose outputs: {}", e);
+                    save_failed = true;
+                }
             }
         }
 
-        if cli.save_rois && !is_3d {
-            match cellpose::io::save_rois(&masks_2d, path, None, "cell", true) {
-                Ok(out) => {
-                    if cli.verbose {
-                        eprintln!("    saved {}", out.display());
+        if cli.save_rois {
+            match masks.into_dimensionality::<ndarray::Ix2>() {
+                Ok(masks_2d) => {
+                    match cellpose::io::save_rois(&masks_2d, path, None, "cell", true) {
+                        Ok(out) => {
+                            if cli.verbose {
+                                eprintln!("    saved {}", out.display());
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("    error saving ROIs: {}", e);
+                            save_failed = true;
+                        }
                     }
                 }
-                Err(e) => eprintln!("    error saving ROIs: {}", e),
+                Err(_) => eprintln!("    ROIs can only be saved for 2D masks, skipping"),
             }
         }
+        failed_images += usize::from(save_failed);
     }
 
     eprintln!(
@@ -1435,6 +1200,30 @@ fn main() {
         image_files.len(),
         total_cells
     );
+    if failed_images > 0 {
+        eprintln!("{} image(s) failed.", failed_images);
+        std::process::exit(1);
+    }
+}
+
+/// Read an image as `[Y, X, C]`, or as `[Z, Y, X, C]` for volumetric processing.
+fn read_image(
+    path: &Path,
+    volumetric: bool,
+    channel_axis: Option<usize>,
+    z_axis: Option<usize>,
+) -> cellpose::Result<ArrayD<f32>> {
+    if !volumetric {
+        let img = cellpose::io::imread(path)?;
+        return cellpose::convert_image(&img, channel_axis, z_axis, false);
+    }
+    if channel_axis.is_none() && z_axis.is_none() {
+        return cellpose::io::imread_3d(path);
+    }
+    let img = cellpose::io::imread(path)?;
+    // Take the first remaining axis as Z, like `imread_3d`.
+    let z_axis = z_axis.unwrap_or(usize::from(channel_axis == Some(0)));
+    cellpose::convert_image(&img, channel_axis, Some(z_axis), true)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1464,12 +1253,13 @@ fn output_suffix(cli: &Cli, image_path: &Path) -> String {
     }
 
     let savedir = cli.savedir.as_ref().map(PathBuf::from).unwrap();
-    let input_dir = cli
-        .dir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| image_path.parent().unwrap_or(Path::new(".")).to_path_buf());
-    let same_dir = same_path_best_effort(&savedir, &input_dir);
+    // Compare with the image's own folder: with --look_one_level_down it is
+    // not --dir, and for a bare file name the parent is empty.
+    let input_dir = match image_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let same_dir = same_path_best_effort(&savedir, input_dir);
     if same_dir {
         "_cp_masks".to_string()
     } else {
@@ -1486,59 +1276,19 @@ fn same_path_best_effort(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Max-projection of 3D label mask to 2D (takes the label with the largest area at each pixel).
-fn max_project_labels(masks: &Array3<i32>) -> Array2<i32> {
-    let (nz, h, w) = masks.dim();
-    let mut out = Array2::<i32>::zeros((h, w));
-    for y in 0..h {
-        for x in 0..w {
-            // Take the first non-zero label found (top-most z-slice)
-            for z in 0..nz {
-                let v = masks[[z, y, x]];
-                if v > 0 {
-                    out[[y, x]] = v;
-                    break;
-                }
-            }
-        }
+/// Remove masks that touch any edge of the image or volume and renumber the rest.
+fn exclude_edge_masks(masks: ArrayD<i32>) -> ArrayD<i32> {
+    match masks.ndim() {
+        2 => match masks.into_dimensionality::<ndarray::Ix2>() {
+            Ok(m) => cellpose::utils::remove_edge_masks(&m, true).into_dyn(),
+            Err(_) => unreachable!("checked to be 2D"),
+        },
+        3 => match masks.into_dimensionality::<ndarray::Ix3>() {
+            Ok(m) => cellpose::utils::remove_edge_masks_3d(&m, true).into_dyn(),
+            Err(_) => unreachable!("checked to be 3D"),
+        },
+        _ => masks,
     }
-    out
-}
-
-/// Remove masks that touch any edge of the image.
-fn exclude_edge_masks(masks: &Array2<i32>) -> Array2<i32> {
-    use std::collections::HashSet;
-    let (h, w) = masks.dim();
-    let mut edge_labels = HashSet::new();
-
-    // Top and bottom rows
-    for x in 0..w {
-        let top = masks[[0, x]];
-        let bot = masks[[h - 1, x]];
-        if top > 0 {
-            edge_labels.insert(top);
-        }
-        if bot > 0 {
-            edge_labels.insert(bot);
-        }
-    }
-    // Left and right columns
-    for y in 0..h {
-        let left = masks[[y, 0]];
-        let right = masks[[y, w - 1]];
-        if left > 0 {
-            edge_labels.insert(left);
-        }
-        if right > 0 {
-            edge_labels.insert(right);
-        }
-    }
-
-    if edge_labels.is_empty() {
-        return masks.clone();
-    }
-
-    masks.mapv(|v| if edge_labels.contains(&v) { 0 } else { v })
 }
 
 #[cfg(test)]
@@ -1804,6 +1554,30 @@ mod tests {
         ])
         .expect("different-directory savedir should parse");
         assert_eq!(output_suffix(&cli, Path::new("/tmp/img.tif")), "");
+    }
+
+    #[test]
+    fn output_suffix_protects_images_next_to_savedir() {
+        // A bare file name lives in the current directory.
+        let args = ["cellpose", "--image_path", "img.png", "--savedir", "."];
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--output_name", ""])).unwrap();
+        assert_eq!(output_suffix(&cli, Path::new("img.png")), "_cp_masks");
+        // --look_one_level_down finds images below --dir.
+        let args = ["cellpose", "--dir", "/", "--savedir", "/tmp"];
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--output_name", ""])).unwrap();
+        assert_eq!(output_suffix(&cli, Path::new("/tmp/img.png")), "_cp_masks");
+    }
+
+    #[test]
+    fn numeric_limits_are_checked_while_parsing() {
+        let parse = |flag: &str, value: &str| {
+            Cli::try_parse_from(["cellpose", "--image_path", "a.png", flag, value])
+        };
+        assert_eq!(parse("--min_size", "-1").unwrap().min_size, -1);
+        let cli = parse("--cellprob_threshold", "-1.5").unwrap();
+        assert_eq!(cli.cellprob_threshold, -1.5);
+        assert!(parse("--batch_size", "0").is_err());
+        assert!(parse("--bsize", "0").is_err());
     }
 
     #[test]
