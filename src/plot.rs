@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use image::{ImageBuffer, Rgb};
-use ndarray::{s, Array1, Array2, Array3, ArrayD, IxDyn};
+use ndarray::{s, Array1, Array2, Array3, ArrayD, Axis, IxDyn};
 use rand::Rng;
 
 use crate::error::{CellposeError, Result};
@@ -65,6 +65,14 @@ pub fn show_segmentation(
     file_name: Option<&Path>,
 ) -> Result<ShowSegmentationPanels> {
     let original_image = show_segmentation_image(img, channels)?;
+    let (img_ly, img_lx, _) = original_image.dim();
+    if maski.dim() != (img_ly, img_lx) {
+        return Err(CellposeError::Shape(format!(
+            "mask shape {:?} does not match image shape {:?}",
+            maski.dim(),
+            (img_ly, img_lx)
+        )));
+    }
     let outlines = utils::masks_to_outlines(maski);
     let mut predicted_outlines = original_image.clone();
     let (ly, lx) = outlines.dim();
@@ -108,11 +116,8 @@ pub fn image_to_rgb(img0: &ArrayD<f32>, channels: &[usize]) -> Result<Array3<u8>
                 shape
             )));
         }
-        img = img
-            .into_shape_with_order(IxDyn(&[shape[0], shape[1], 1]))
-            .map_err(|e| CellposeError::Shape(e.to_string()))?;
-    }
-    if img.ndim() == 3 && img.shape()[0] < 5 {
+        img = img.insert_axis(Axis(2));
+    } else if img.ndim() == 3 && img.shape()[0] < 5 {
         let shape = img.shape().to_vec();
         let mut moved = ArrayD::<f32>::zeros(IxDyn(&[shape[1], shape[2], shape[0]]));
         for c in 0..shape[0] {
@@ -209,7 +214,7 @@ pub fn mask_rgb(masks: &Array2<i32>, colors: Option<&Array2<f32>>) -> Array3<u8>
     for n in 0..max_label {
         let hue = colors_hsv
             .as_ref()
-            .map(|c| c[[n, 0]])
+            .and_then(|c| c.get([n, 0]).copied())
             .unwrap_or_else(|| rng.random::<f32>());
         let sat = rng.random::<f32>() * 0.5 + 0.5;
         let val = rng.random::<f32>() * 0.5 + 0.5;
@@ -227,6 +232,11 @@ pub fn mask_rgb(masks: &Array2<i32>, colors: Option<&Array2<f32>>) -> Array3<u8>
 }
 
 /// Rust snake_case equivalent of Python `plot.mask_overlay`.
+///
+/// Labels without a row in `colors` get a random hue.
+///
+/// # Panics
+/// Panics if `masks` is larger than the image.
 pub fn mask_overlay(
     img: &ArrayD<f32>,
     masks: &Array2<i32>,
@@ -257,7 +267,10 @@ pub fn mask_overlay(
         for y in 0..mask_ly {
             for x in 0..mask_lx {
                 if masks[[y, x]] == n as i32 + 1 {
-                    hsv[[y, x, 0]] = colors_hsv.as_ref().map(|c| c[[n, 0]]).unwrap_or(hues[n]);
+                    hsv[[y, x, 0]] = colors_hsv
+                        .as_ref()
+                        .and_then(|c| c.get([n, 0]).copied())
+                        .unwrap_or(hues[n]);
                     hsv[[y, x, 1]] = 1.0;
                 }
             }
@@ -436,14 +449,16 @@ fn outer_boundaries(masks: &Array2<i32>) -> Array2<bool> {
     let mut out = Array2::<bool>::default((ly, lx));
     for y in 0..ly {
         for x in 0..lx {
-            if masks[[y, x]] == 0 && thick[[y, x]] {
-                out[[y, x]] = true;
-            } else if masks[[y, x]] != 0 {
-                out[[y, x]] = boundary_neighbors(y, x, ly, lx).any(|(yy, xx)| {
-                    let neighbor = masks[[yy, xx]];
-                    neighbor != 0 && neighbor != masks[[y, x]]
-                });
-            }
+            let label = masks[[y, x]];
+            // Like skimage, touching objects are found with full connectivity.
+            out[[y, x]] = thick[[y, x]]
+                && (label == 0
+                    || (y.saturating_sub(1)..(y + 2).min(ly)).any(|yy| {
+                        (x.saturating_sub(1)..(x + 2).min(lx)).any(|xx| {
+                            let neighbor = masks[[yy, xx]];
+                            neighbor != 0 && neighbor != label
+                        })
+                    }));
         }
     }
     out

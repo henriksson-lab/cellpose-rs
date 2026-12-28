@@ -435,7 +435,7 @@ pub fn fill_holes_and_remove_small_masks(masks: &Array2<i32>, min_size: i32) -> 
 /// Counts and renumbers labels over the full volume, matching Cellpose's 3D
 /// small-mask behavior after stitching.
 pub fn fill_holes_and_remove_small_masks_3d(masks: &Array3<i32>, min_size: i32) -> Array3<i32> {
-    let masks = if min_size > 0 {
+    let mut masks = if min_size > 0 {
         remove_small_masks_python_counts_3d(masks, min_size)
     } else {
         masks.clone()
@@ -450,6 +450,10 @@ pub fn fill_holes_and_remove_small_masks_3d(masks: &Array3<i32>, min_size: i32) 
         if let Some((zr, yr, xr)) = objects.get(&old_lbl) {
             let sub = masks.slice(s![zr.clone(), yr.clone(), xr.clone()]);
             let binary: Array3<bool> = sub.mapv(|v| v == old_lbl);
+            if !binary.iter().any(|&v| v) {
+                // Swallowed by a filled hole of an earlier label.
+                continue;
+            }
             let filled = fill_holes_binary_3d(&binary);
             new_label += 1;
 
@@ -462,6 +466,7 @@ pub fn fill_holes_and_remove_small_masks_3d(masks: &Array3<i32>, min_size: i32) 
                     for x in 0..sx {
                         if filled[[z, y, x]] {
                             out[[zstart + z, ystart + y, xstart + x]] = new_label;
+                            masks[[zstart + z, ystart + y, xstart + x]] = old_lbl;
                         }
                     }
                 }
@@ -522,7 +527,7 @@ pub fn stitch_3d(masks: &Array3<i32>, stitch_threshold: f32) -> Array3<i32> {
         return masks.clone();
     }
 
-    let mut out = masks.to_owned();
+    let mut out = masks.mapv(|v| v.max(0));
     let mut mmax = out.slice(s![0, .., ..]).iter().copied().max().unwrap_or(0);
     let mut empty = false;
 
@@ -553,7 +558,16 @@ pub fn stitch_3d(masks: &Array3<i32>, stitch_threshold: f32) -> Array3<i32> {
         }
 
         let n_curr = curr_max as usize;
-        let n_prev = prev_max as usize;
+        // Labels accumulate over the stack, so only track those in this slice.
+        let mut prev_labels: Vec<i32> = prev.iter().copied().filter(|&v| v > 0).collect();
+        prev_labels.sort_unstable();
+        prev_labels.dedup();
+        let prev_index: HashMap<i32, usize> = prev_labels
+            .iter()
+            .enumerate()
+            .map(|(i, &label)| (label, i))
+            .collect();
+        let n_prev = prev_labels.len();
         let mut iou = vec![vec![0.0f32; n_prev]; n_curr];
         let mut curr_counts = vec![0u64; n_curr];
         let mut prev_counts = vec![0u64; n_prev];
@@ -563,16 +577,16 @@ pub fn stitch_3d(masks: &Array3<i32>, stitch_threshold: f32) -> Array3<i32> {
         for r in 0..ny {
             for c in 0..nx {
                 let cv = curr[[r, c]];
-                let pv = prev[[r, c]];
+                let pi = prev_index.get(&prev[[r, c]]).copied();
                 if cv > 0 {
                     let ci = cv as usize - 1;
                     curr_counts[ci] += 1;
-                    if pv > 0 {
-                        inter[ci][pv as usize - 1] += 1;
+                    if let Some(pi) = pi {
+                        inter[ci][pi] += 1;
                     }
                 }
-                if pv > 0 {
-                    prev_counts[pv as usize - 1] += 1;
+                if let Some(pi) = pi {
+                    prev_counts[pi] += 1;
                 }
             }
         }
@@ -623,7 +637,7 @@ pub fn stitch_3d(masks: &Array3<i32>, stitch_threshold: f32) -> Array3<i32> {
             if best_val == 0.0 {
                 unmatched.push(ci + 1);
             } else {
-                istitch[ci + 1] = best_pi as i32 + 1;
+                istitch[ci + 1] = prev_labels[best_pi];
             }
         }
         for (i, &label) in unmatched.iter().enumerate() {
@@ -1393,7 +1407,8 @@ fn external_contours_for_label(
 
     find_contours::<i32>(&binary)
         .into_iter()
-        .filter(|contour| contour.border_type == BorderType::Outer)
+        // Like OpenCV's RETR_EXTERNAL, ignore islands nested inside holes.
+        .filter(|contour| contour.border_type == BorderType::Outer && contour.parent.is_none())
         .map(|contour| {
             contour
                 .points
@@ -2038,5 +2053,44 @@ mod tests {
         assert_eq!(masks[[0, 0]], 1);
         assert_eq!(masks[[0, 1]], 1);
         assert_eq!(masks[[1, 2]], 2);
+    }
+
+    #[test]
+    fn test_fill_holes_3d_absorbs_nested_label_like_python() {
+        let vol = Array3::from_shape_fn((9, 9, 9), |(z, y, x)| {
+            let d = [z, y, x].map(|v| v.abs_diff(4)).into_iter().max().unwrap();
+            match d {
+                0 | 1 => 2,
+                3 => 1,
+                _ => 0,
+            }
+        });
+        let filled = fill_holes_and_remove_small_masks_3d(&vol, 1);
+        assert_eq!(filled.iter().filter(|&&v| v == 1).count(), 343);
+        assert_eq!(filled.iter().copied().max(), Some(1));
+    }
+
+    #[test]
+    fn test_outlines_ignore_islands_inside_holes_like_python() {
+        let masks = Array2::from_shape_fn((13, 13), |(y, x)| {
+            let d = y.abs_diff(6).max(x.abs_diff(6));
+            i32::from(d <= 1 || d == 4 || d == 5)
+        });
+        let outlines = masks_to_outlines(&masks);
+        assert!(!outlines[[5, 5]]);
+        assert_eq!(outlines.iter().filter(|&&v| v).count(), 40);
+    }
+
+    #[test]
+    fn test_stitch_3d_handles_sparse_and_negative_labels() {
+        let vol = ndarray::arr3(&[
+            [[i32::MAX - 5, 0], [0, -3]],
+            [[1, 0], [0, 2]],
+            [[1, 0], [0, -1]],
+        ]);
+        let out = stitch_3d(&vol, 0.25);
+        assert_eq!(out[[1, 0, 0]], i32::MAX - 5);
+        assert_eq!(out[[2, 0, 0]], i32::MAX - 5);
+        assert_eq!(out[[2, 1, 1]], 0);
     }
 }

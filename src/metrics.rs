@@ -62,12 +62,11 @@ pub fn average_precision(
         let n_true = unique_count_minus_background(&masks_true[n]) as f32;
         let n_pred = unique_count_minus_background(&masks_pred[n]) as f32;
         if n_pred > 0.0 {
-            let full_iou = intersection_over_union(&masks_true[n], &masks_pred[n])?;
-            let iou = submatrix_without_background(
-                &full_iou,
-                max_label(&masks_true[n]),
-                max_label(&masks_pred[n]),
-            );
+            // Scores do not depend on label values; compact them to bound the table.
+            let truth = compact_labels(&masks_true[n]);
+            let pred = compact_labels(&masks_pred[n]);
+            let full_iou = intersection_over_union(&truth, &pred)?;
+            let iou = submatrix_without_background(&full_iou, max_label(&truth), max_label(&pred));
             for (k, &th) in threshold.iter().enumerate() {
                 tp[n][k] = true_positive(&iou, th) as f32;
             }
@@ -116,8 +115,10 @@ pub fn aggregated_jaccard_index(
 
     let mut aji = vec![0.0; masks_true.len()];
     for n in 0..masks_true.len() {
-        let (_, preds) = mask_ious(&masks_true[n], &masks_pred[n])?;
-        let overlap = label_overlap(&masks_true[n], &masks_pred[n])?;
+        let truth = compact_labels(&masks_true[n]);
+        let pred = compact_labels(&masks_pred[n]);
+        let (_, preds) = mask_ious(&truth, &pred)?;
+        let overlap = label_overlap(&truth, &pred)?;
         let union = masks_true[n]
             .iter()
             .zip(masks_pred[n].iter())
@@ -177,8 +178,9 @@ pub fn boundary_scores(
             let mut fp = 0usize;
             let mut fn_ = 0usize;
             for (&t, &p) in otrue.iter().zip(opred.iter()) {
-                let t = t == 1;
-                let p = p == 1;
+                // Python convolves bool arrays, so a count saturates to `True`.
+                let t = t > 0;
+                let p = p > 0;
                 if t && p {
                     tp += 1;
                 } else if !t && p {
@@ -313,6 +315,18 @@ fn submatrix_without_background(iou: &[Vec<f32>], n_true: usize, n_pred: usize) 
     (0..n_true)
         .map(|r| (0..n_pred).map(|c| iou[r + 1][c + 1]).collect())
         .collect()
+}
+
+/// Renumber positive labels to `1..=n`, leaving other values (which
+/// `label_overlap` rejects) untouched.
+fn compact_labels(masks: &Array2<i32>) -> Array2<i32> {
+    let mut labels: Vec<i32> = masks.iter().copied().filter(|&v| v > 0).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    masks.mapv(|v| match labels.binary_search(&v) {
+        Ok(i) => i as i32 + 1,
+        Err(_) => v,
+    })
 }
 
 fn max_label(masks: &Array2<i32>) -> usize {
@@ -524,13 +538,22 @@ mod tests {
     }
 
     #[test]
-    fn boundary_scores_uses_python_exact_convolution_count_semantics() {
+    fn boundary_scores_match_python() {
         let masks = array![[0, 1], [0, 1]];
         let (precision, recall, fscore) =
             boundary_scores(&[masks.clone()], &[masks], &[1.0]).unwrap();
-        assert!(precision[0][0].is_nan());
-        assert!(recall[0][0].is_nan());
-        assert!(fscore[0][0].is_nan());
+        assert_eq!(precision[0][0], 1.0);
+        assert_eq!(recall[0][0], 1.0);
+        assert_eq!(fscore[0][0], 1.0);
+    }
+
+    #[test]
+    fn scores_accept_huge_sparse_labels() {
+        let truth = array![[1, 1, 0], [0, i32::MAX, i32::MAX]];
+        let pred = array![[i32::MAX, i32::MAX, 0], [0, 7, 7]];
+        let (ap, ..) = average_precision(&[truth.clone()], &[pred.clone()], &[0.5]).unwrap();
+        assert_eq!(ap[0][0], 1.0);
+        assert_eq!(aggregated_jaccard_index(&[truth], &[pred]).unwrap(), [1.0]);
     }
 
     #[test]

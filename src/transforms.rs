@@ -326,7 +326,7 @@ pub fn normalize99_downsample(
     downsample: bool,
 ) -> ArrayD<f32> {
     let mut x = y.mapv(|v| v as f64);
-    let mut sorted: Vec<f64> = if downsample && x.len() > 224usize.pow(3) {
+    let mut sampled: Vec<f64> = if downsample && x.len() > 224usize.pow(3) {
         let mut step: Vec<usize> = x.shape().iter().map(|&dim| (dim / 224).max(1)).collect();
         if x.ndim() == 3 {
             step[0] = (x.shape()[0] / 50).max(1);
@@ -337,15 +337,11 @@ pub fn normalize99_downsample(
     } else {
         x.iter().copied().collect()
     };
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    let n = sorted.len();
-    if n == 0 {
+    if sampled.is_empty() {
         return y.clone();
     }
 
-    let x01 = percentile_sorted(&sorted, lower);
-    let x99 = percentile_sorted(&sorted, upper);
+    let (x01, x99) = percentile_pair(&mut sampled, lower, upper);
 
     if x99 - x01 > 1e-3 {
         x.mapv_inplace(|v| (v - x01) / (x99 - x01));
@@ -449,7 +445,9 @@ pub fn normalize_img(img: &ArrayD<f32>, params: &NormalizeParams) -> Result<Arra
         let per_plane = img_norm.ndim() == 4 && !params.norm3d;
         for c in 0..nchan {
             let mut channel = extract_last_channel(&img_norm, c);
-            if channel_ptp(&channel) <= 1e-6 {
+            // Like Python, a NaN range (any NaN pixel) also skips the channel.
+            let has_range = channel_ptp(&channel) > 1e-6;
+            if !has_range {
                 continue;
             }
             cgood[c] = true;
@@ -591,6 +589,12 @@ pub fn convert_image(
                 "2D image but channel_axis specified".into(),
             ));
         }
+        if ndim == 4 && ch_ax == 0 {
+            return Err(CellposeError::Shape(
+                "channel_axis cannot be 0 for 4D images, as this is reserved for batch dimension"
+                    .into(),
+            ));
+        }
         return reorder_channel_last(x, checked_axis(ch_ax, ndim, "channel_axis")?);
     }
 
@@ -613,6 +617,10 @@ pub fn convert_image(
                 x.clone()
             };
             truncate_channels(&x_reordered)
+        }
+        // Guess channel axis: second vs last by size
+        4 if x.shape()[1] < x.shape()[3] => {
+            truncate_channels(&x.clone().permuted_axes(IxDyn(&[0, 2, 3, 1])))
         }
         4 => truncate_channels(x),
         _ => unreachable!("ndim was validated above"),
@@ -974,6 +982,12 @@ pub fn resize_image(
     rsz: Option<[f64; 2]>,
     no_channels: bool,
 ) -> Result<ArrayD<f32>> {
+    if img0.ndim() < if no_channels { 2 } else { 3 } && ly.is_none() {
+        return Err(CellposeError::Shape(format!(
+            "cannot rescale image of shape {:?} with no_channels={no_channels}",
+            img0.shape()
+        )));
+    }
     let (ly, lx) = match (ly, lx, rsz) {
         (Some(ly), Some(lx), _) => (ly, lx),
         (Some(_), None, _) => {
@@ -1176,6 +1190,38 @@ pub fn random_rotate_and_resize(
                     label.ndim()
                 )));
             }
+        }
+    }
+
+    let layout = |a: &ArrayD<f32>| (a.ndim(), if a.ndim() > 2 { a.shape()[0] } else { 1 });
+    let consistent = |arrays: &[ArrayD<f32>]| {
+        (2..=4).contains(&arrays[0].ndim())
+            && arrays.iter().all(|a| layout(a) == layout(&arrays[0]))
+    };
+    if !consistent(x) || !y.is_none_or(consistent) {
+        return Err(CellposeError::Shape(
+            "all images (and all labels) must be 2D-4D with the same number of dimensions and channels"
+                .into(),
+        ));
+    }
+    if let Some(labels) = y {
+        let mismatched = x.iter().zip(labels).any(|(img, label)| {
+            let spatial = img
+                .ndim()
+                .min(label.ndim())
+                .min(if x[0].ndim() > 3 { 3 } else { 2 });
+            img.shape()[img.ndim() - spatial..] != label.shape()[label.ndim() - spatial..]
+        });
+        let (label_ndim, nt) = layout(&labels[0]);
+        if mismatched || (label_ndim > 3) != (x[0].ndim() > 3) {
+            return Err(CellposeError::Shape(
+                "image and label spatial dimensions must match".into(),
+            ));
+        }
+        if label_ndim > 3 && nt == 2 {
+            return Err(CellposeError::Shape(
+                "3D labels need one channel or at least three flow channels".into(),
+            ));
         }
     }
 
@@ -1573,10 +1619,15 @@ fn linspace_int(start: usize, end: usize, n: usize) -> Vec<usize> {
     if n <= 1 {
         return vec![start];
     }
+    // Same evaluation order as numpy, so truncation agrees.
+    let step = (end as f64 - start as f64) / (n - 1) as f64;
     (0..n)
         .map(|i| {
-            let t = i as f64 / (n - 1) as f64;
-            (start as f64 + t * (end as f64 - start as f64)) as usize
+            if i == n - 1 {
+                end
+            } else {
+                (i as f64 * step + start as f64) as usize
+            }
         })
         .collect()
 }
@@ -1733,12 +1784,11 @@ fn channel_ptp(arr: &ArrayD<f32>) -> f32 {
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
     for &v in arr.iter() {
-        if v < min {
-            min = v;
+        if v.is_nan() {
+            return f32::NAN;
         }
-        if v > max {
-            max = v;
-        }
+        min = min.min(v);
+        max = max.max(v);
     }
     max - min
 }
@@ -1777,6 +1827,18 @@ fn single_channel_stack(img: &ArrayD<f32>, name: &str) -> Result<Array3<f32>> {
         .expect("stack is three-dimensional"))
 }
 
+/// Lower and upper percentiles; NaN if any value is NaN, like `np.percentile`.
+fn percentile_pair(values: &mut [f64], lower: f64, upper: f64) -> (f64, f64) {
+    if values.iter().any(|v| v.is_nan()) {
+        return (f64::NAN, f64::NAN);
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    (
+        percentile_sorted(values, lower),
+        percentile_sorted(values, upper),
+    )
+}
+
 /// Tile-wise percentile normalization, matching Python `normalize99_tile`.
 ///
 /// `img` is a single channel of shape `[Y, X]`, or `[Z, Y, X]` for a z-stack.
@@ -1793,6 +1855,11 @@ pub fn normalize99_tile(
     smooth3d: u32,
 ) -> Result<ArrayD<f32>> {
     let mut out = single_channel_stack(img, "normalize99_tile")?;
+    if blocksize == 0 || out.is_empty() {
+        return Err(CellposeError::Normalization(
+            "normalize99_tile needs a non-empty image and blocksize > 0".into(),
+        ));
+    }
     let (lz, ly, lx) = out.dim();
 
     let block_y = blocksize.min(ly);
@@ -1819,9 +1886,9 @@ pub fn normalize99_tile(
                     .iter()
                     .map(|&v| v as f64)
                     .collect();
-                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                lo_tiles[[z, j, i]] = percentile_sorted(&vals, lower) as f32;
-                hi_tiles[[z, j, i]] = percentile_sorted(&vals, upper) as f32;
+                let (lo, hi) = percentile_pair(&mut vals, lower, upper);
+                lo_tiles[[z, j, i]] = lo as f32;
+                hi_tiles[[z, j, i]] = hi as f32;
             }
         }
         fill_sparse_tiles(
@@ -2597,6 +2664,59 @@ mod tests {
                 assert!((g - w).abs() < 1e-4, "{name}[{i}]: got {g}, want {w}");
             }
         }
+    }
+
+    #[test]
+    fn test_normalize_img_zeroes_channels_with_nan_like_python() {
+        let mut img = ArrayD::from_shape_fn(IxDyn(&[64, 64, 2]), |i| {
+            ((i[0] * 7919 + i[1] * 104729) % 251) as f32
+        });
+        for k in 0..40 {
+            img[IxDyn(&[(k * 37) % 64, (k * 11) % 64, 0])] = f32::NAN;
+        }
+        for blocksize in [0, 16] {
+            let params = NormalizeParams {
+                tile_norm_blocksize: blocksize,
+                ..Default::default()
+            };
+            let out = normalize_img(&img, &params).unwrap();
+            assert!(out.index_axis(Axis(2), 0).iter().all(|&v| v == 0.0));
+            assert!(out.iter().all(|v| v.is_finite()));
+            assert!(out.index_axis(Axis(2), 1).iter().any(|&v| v > 0.5));
+        }
+        let channel = img.index_axis(Axis(2), 0).to_owned();
+        assert!(normalize99(&channel, 1.0, 99.0).iter().all(|&v| v == 0.0));
+        assert!(normalize99_tile(&channel, 0, 1.0, 99.0, 0.1, true, 0).is_err());
+    }
+
+    #[test]
+    fn test_convert_image_4d_guesses_channel_axis_like_python() {
+        let img = ArrayD::<f32>::zeros(IxDyn(&[4, 2, 30, 40]));
+        let out = convert_image(&img, None, None, false).unwrap();
+        assert_eq!(out.shape(), &[4, 30, 40, 2]);
+        assert!(convert_image(&img, Some(0), None, false).is_err());
+    }
+
+    #[test]
+    fn test_linspace_int_matches_numpy_rounding() {
+        // np.linspace(0, 825, 12).astype(int)
+        assert_eq!(
+            linspace_int(0, 825, 12),
+            vec![0, 75, 150, 225, 300, 375, 450, 525, 600, 675, 750, 825]
+        );
+    }
+
+    #[test]
+    fn test_random_rotate_and_resize_rejects_mismatched_channels() {
+        use rand::SeedableRng;
+        let x = [
+            ArrayD::<f32>::zeros(IxDyn(&[1, 8, 8])),
+            ArrayD::<f32>::zeros(IxDyn(&[3, 8, 8])),
+        ];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        assert!(random_rotate_and_resize(&x, None, &Default::default(), &mut rng).is_err());
+        let flat = ArrayD::<f32>::zeros(IxDyn(&[8, 8]));
+        assert!(resize_image(&flat, None, None, Some([2.0, 2.0]), false).is_err());
     }
 
     #[test]
