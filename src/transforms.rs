@@ -2,7 +2,7 @@
 //!
 //! Port of cellpose/transforms.py
 
-use ndarray::{s, Array1, Array2, Array3, Array5, ArrayD, Axis, Ix2, IxDyn};
+use ndarray::{s, Array1, Array2, Array3, Array5, ArrayD, ArrayViewMut2, Axis, Ix2, IxDyn};
 use rustfft::{num_complex::Complex32, FftPlanner};
 
 use crate::error::{CellposeError, Result};
@@ -382,7 +382,20 @@ fn collect_strided_values(
 /// # Arguments
 /// * `img` - Input image, ndim >= 3
 /// * `params` - Normalization parameters
+///
+/// With `normalize == false` the image is returned as is and all other
+/// parameters are ignored, except `invert`, which is an error. Channels with no
+/// range of intensities are set to zero.
 pub fn normalize_img(img: &ArrayD<f32>, params: &NormalizeParams) -> Result<ArrayD<f32>> {
+    if !params.normalize {
+        if params.invert {
+            return Err(CellposeError::Normalization(
+                "Cannot invert image without normalization".into(),
+            ));
+        }
+        return Ok(img.clone());
+    }
+
     if img.ndim() < 3 {
         return Err(CellposeError::Normalization(
             "Image needs to have at least 3 dimensions".into(),
@@ -419,6 +432,11 @@ pub fn normalize_img(img: &ArrayD<f32>, params: &NormalizeParams) -> Result<Arra
                 "lowhigh must have 2 or nchan*2 values".into(),
             ));
         };
+        if bounds.iter().any(|b| b[0] >= b[1]) {
+            return Err(CellposeError::Normalization(
+                "`lowhigh` lower bound must be less than upper bound for all channels".into(),
+            ));
+        }
         for c in 0..nchan {
             let lower = bounds[c][0] as f64;
             let upper = bounds[c][1] as f64;
@@ -428,69 +446,49 @@ pub fn normalize_img(img: &ArrayD<f32>, params: &NormalizeParams) -> Result<Arra
             cgood[c] = true;
         }
     } else {
-        if params.sharpen_radius > 0.0 || params.smooth_radius > 0.0 {
-            img_norm = smooth_sharpen_img_channels_last(
-                &img_norm,
-                params.smooth_radius,
-                params.sharpen_radius,
-            )?;
-        }
+        let per_plane = img_norm.ndim() == 4 && !params.norm3d;
+        for c in 0..nchan {
+            let mut channel = extract_last_channel(&img_norm, c);
+            if channel_ptp(&channel) <= 1e-6 {
+                continue;
+            }
+            cgood[c] = true;
 
-        if params.tile_norm_blocksize > 0 {
-            img_norm = normalize99_tile(
-                &img_norm,
-                params.tile_norm_blocksize as usize,
-                pct_lo,
-                pct_hi,
-                0.1,
-                params.norm3d,
-                params.tile_norm_smooth3d,
-                false,
-            )?;
-            cgood.fill(true);
-        } else if params.normalize {
-            // Standard percentile normalization
-            let ndim = img_norm.ndim();
-            if ndim == 3 || params.norm3d {
-                // YXC or ZYXC with norm3D=True: normalize per channel over entire volume
-                for c in 0..nchan {
-                    let channel_data = extract_last_channel(&img_norm, c);
-                    let ptp = channel_ptp(&channel_data);
-                    if ptp > 0.0 {
-                        let normed = normalize99_downsample(&channel_data, pct_lo, pct_hi, true);
-                        set_last_channel(&mut img_norm, c, &normed);
-                        cgood[c] = true;
-                    }
+            if params.sharpen_radius > 0.0 || params.smooth_radius > 0.0 {
+                channel =
+                    smooth_sharpen_img(&channel, params.smooth_radius, params.sharpen_radius)?;
+            }
+
+            if params.tile_norm_blocksize > 0 {
+                channel = normalize99_tile(
+                    &channel,
+                    params.tile_norm_blocksize as usize,
+                    pct_lo,
+                    pct_hi,
+                    0.1,
+                    params.norm3d,
+                    params.tile_norm_smooth3d,
+                )?;
+            } else if per_plane {
+                // ZYXC with norm3D=False: normalize each Z-slice separately
+                for mut plane in channel.axis_iter_mut(Axis(0)) {
+                    let normed =
+                        normalize99_downsample(&plane.to_owned().into_dyn(), pct_lo, pct_hi, true);
+                    plane.assign(&normed);
                 }
             } else {
-                // ZYXC with norm3D=False: normalize per Z-slice per channel
-                let nz = img_norm.shape()[0];
-                for z in 0..nz {
-                    for c in 0..nchan {
-                        let slice_data = extract_zslice_channel(&img_norm, z, c);
-                        let ptp = channel_ptp(&slice_data);
-                        if ptp > 0.0 {
-                            let normed = normalize99_downsample(&slice_data, pct_lo, pct_hi, true);
-                            set_zslice_channel(&mut img_norm, z, c, &normed);
-                            cgood[c] = true;
-                        }
-                    }
-                }
+                // YXC, or ZYXC with norm3D=True: normalize over the entire volume
+                channel = normalize99_downsample(&channel, pct_lo, pct_hi, true);
             }
+            set_last_channel(&mut img_norm, c, &channel);
         }
     }
 
     if params.invert {
-        if params.lowhigh.is_some() || params.tile_norm_blocksize > 0 || params.normalize {
-            for (c, &did_normalize) in cgood.iter().enumerate() {
-                if did_normalize {
-                    apply_to_last_channel(&mut img_norm, c, |v| 1.0 - v);
-                }
+        for (c, &did_normalize) in cgood.iter().enumerate() {
+            if did_normalize {
+                apply_to_last_channel(&mut img_norm, c, |v| 1.0 - v);
             }
-        } else {
-            return Err(CellposeError::Normalization(
-                "Cannot invert image without normalization".into(),
-            ));
         }
     }
 
@@ -527,7 +525,9 @@ pub struct NormalizeParams {
     pub smooth_radius: f32,
     /// Tile-based normalization block size (0 = disabled)
     pub tile_norm_blocksize: u32,
-    /// Smoothing factor for tile normalization in 3D
+    /// Standard deviation (in planes) of the gaussian smoothing of the tile
+    /// normalization values across z. Only used when `norm3d` is false and
+    /// `tile_norm_blocksize > 0` (0 = disabled).
     pub tile_norm_smooth3d: u32,
     /// Channel axis to normalize over; Python default is -1.
     pub axis: isize,
@@ -544,7 +544,7 @@ impl Default for NormalizeParams {
             sharpen_radius: 0.0,
             smooth_radius: 0.0,
             tile_norm_blocksize: 0,
-            tile_norm_smooth3d: 1,
+            tile_norm_smooth3d: 0,
             axis: -1,
         }
     }
@@ -1755,27 +1755,34 @@ fn set_last_channel(arr: &mut ArrayD<f32>, c: usize, data: &ArrayD<f32>) {
     slice.assign(data);
 }
 
-fn extract_zslice_channel(arr: &ArrayD<f32>, z: usize, c: usize) -> ArrayD<f32> {
-    let ndim = arr.ndim();
-    arr.index_axis(Axis(0), z)
-        .index_axis(Axis(ndim - 2), c) // after removing axis 0, channel axis is ndim-2
-        .to_owned()
-        .into_dyn()
-}
-
-fn set_zslice_channel(arr: &mut ArrayD<f32>, z: usize, c: usize, data: &ArrayD<f32>) {
-    let ndim = arr.ndim();
-    let mut slice = arr.index_axis_mut(Axis(0), z);
-    let mut ch_slice = slice.index_axis_mut(Axis(ndim - 2), c);
-    ch_slice.assign(data);
-}
-
 fn apply_to_last_channel(arr: &mut ArrayD<f32>, c: usize, f: impl Fn(f32) -> f32) {
     let ndim = arr.ndim();
     arr.index_axis_mut(Axis(ndim - 1), c).mapv_inplace(|v| f(v));
 }
 
+/// View a single-channel `[Y, X]` or `[Z, Y, X]` image as `[Z, Y, X]`.
+fn single_channel_stack(img: &ArrayD<f32>, name: &str) -> Result<Array3<f32>> {
+    let stack = match img.ndim() {
+        2 => img.view().insert_axis(Axis(0)).to_owned(),
+        3 => img.clone(),
+        _ => {
+            return Err(CellposeError::Normalization(format!(
+                "{name} expects a single-channel image of shape Ly x Lx or Lz x Ly x Lx, got shape {:?}",
+                img.shape()
+            )));
+        }
+    };
+    Ok(stack
+        .into_dimensionality()
+        .expect("stack is three-dimensional"))
+}
+
 /// Tile-wise percentile normalization, matching Python `normalize99_tile`.
+///
+/// `img` is a single channel of shape `[Y, X]`, or `[Z, Y, X]` for a z-stack.
+/// With `norm3d` every plane shares the same tile normalization; otherwise each
+/// plane is normalized separately and `smooth3d > 0` smooths the tile values
+/// across z with that standard deviation (in planes).
 pub fn normalize99_tile(
     img: &ArrayD<f32>,
     blocksize: usize,
@@ -1784,268 +1791,132 @@ pub fn normalize99_tile(
     tile_overlap: f64,
     norm3d: bool,
     smooth3d: u32,
-    is3d: bool,
 ) -> Result<ArrayD<f32>> {
-    let is1c = img.ndim() == 2 || (is3d && img.ndim() == 3);
-    let work = if img.ndim() == 2 {
-        img.view().insert_axis(Axis(2)).to_owned().into_dyn()
-    } else if is3d && img.ndim() == 3 {
-        img.view().insert_axis(Axis(3)).to_owned().into_dyn()
-    } else {
-        img.clone()
-    };
-
-    let mut out = normalize99_tile_channels_last(
-        &work,
-        blocksize,
-        lower,
-        upper,
-        tile_overlap,
-        norm3d,
-        smooth3d,
-    )?;
-    if is1c {
-        let last = out.ndim() - 1;
-        out = out.index_axis(Axis(last), 0).to_owned().into_dyn();
-    }
-    Ok(out)
-}
-
-fn normalize99_tile_channels_last(
-    img: &ArrayD<f32>,
-    blocksize: usize,
-    lower: f64,
-    upper: f64,
-    tile_overlap: f64,
-    norm3d: bool,
-    smooth3d: u32,
-) -> Result<ArrayD<f32>> {
-    let shape = img.shape();
-    let (lz, ly, lx, nchan, had_z) = match img.ndim() {
-        3 => (1, shape[0], shape[1], shape[2], false),
-        4 => (shape[0], shape[1], shape[2], shape[3], true),
-        _ => {
-            return Err(CellposeError::Normalization(
-                "tile normalization requires YXC or ZYXC input".into(),
-            ));
-        }
-    };
+    let mut out = single_channel_stack(img, "normalize99_tile")?;
+    let (lz, ly, lx) = out.dim();
 
     let block_y = blocksize.min(ly);
     let block_x = blocksize.min(lx);
     let tile_overlap = tile_overlap.clamp(0.05, 0.5);
-    let ny = if ly <= blocksize {
-        1
-    } else {
-        ((1.0 + 2.0 * tile_overlap) * ly as f64 / blocksize as f64).ceil() as usize
+    let n_tiles = |len: usize| {
+        if len <= blocksize {
+            1
+        } else {
+            ((1.0 + 2.0 * tile_overlap) * len as f64 / blocksize as f64).ceil() as usize
+        }
     };
-    let nx = if lx <= blocksize {
-        1
-    } else {
-        ((1.0 + 2.0 * tile_overlap) * lx as f64 / blocksize as f64).ceil() as usize
-    };
+    let (ny, nx) = (n_tiles(ly), n_tiles(lx));
     let ystart = linspace_int(0, ly - block_y, ny);
     let xstart = linspace_int(0, lx - block_x, nx);
 
-    let mut lo_tiles = vec![vec![vec![vec![0.0f32; nchan]; nx]; ny]; lz];
-    let mut hi_tiles = lo_tiles.clone();
+    let mut lo_tiles = Array3::<f32>::zeros((lz, ny, nx));
+    let mut hi_tiles = Array3::<f32>::zeros((lz, ny, nx));
     for z in 0..lz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let y0 = ystart[j];
-                let x0 = xstart[i];
-                for c in 0..nchan {
-                    let mut vals = Vec::with_capacity(block_y * block_x);
-                    for y in y0..y0 + block_y {
-                        for x in x0..x0 + block_x {
-                            vals.push(if had_z {
-                                img[IxDyn(&[z, y, x, c])]
-                            } else {
-                                img[IxDyn(&[y, x, c])]
-                            } as f64);
-                        }
-                    }
-                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    lo_tiles[z][j][i][c] = percentile_sorted(&vals, lower) as f32;
-                    hi_tiles[z][j][i][c] = percentile_sorted(&vals, upper) as f32;
-                }
+        for (j, &y0) in ystart.iter().enumerate() {
+            for (i, &x0) in xstart.iter().enumerate() {
+                let mut vals: Vec<f64> = out
+                    .slice(s![z, y0..y0 + block_y, x0..x0 + block_x])
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect();
+                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                lo_tiles[[z, j, i]] = percentile_sorted(&vals, lower) as f32;
+                hi_tiles[[z, j, i]] = percentile_sorted(&vals, upper) as f32;
             }
         }
+        fill_sparse_tiles(
+            lo_tiles.index_axis_mut(Axis(0), z),
+            hi_tiles.index_axis_mut(Axis(0), z),
+        );
     }
 
-    for z in 0..lz {
-        for c in 0..nchan {
-            fill_sparse_tiles(&mut lo_tiles[z], &mut hi_tiles[z], c);
-        }
+    // Smooth across neighboring tiles in y and x.
+    for axis in 1..3 {
+        gaussian_filter1d(&mut lo_tiles, 1.0, axis);
+        gaussian_filter1d(&mut hi_tiles, 1.0, axis);
     }
-
-    smooth_tile_grid_axis(&mut lo_tiles, 0, 1.0);
-    smooth_tile_grid_axis(&mut hi_tiles, 0, 1.0);
-    smooth_tile_grid_axis(&mut lo_tiles, 1, 1.0);
-    smooth_tile_grid_axis(&mut hi_tiles, 1, 1.0);
-    if norm3d {
-        let sigma = if smooth3d == 0 { 1.0 } else { smooth3d as f32 };
-        smooth_tile_grid_axis(&mut lo_tiles, 1, sigma);
-        smooth_tile_grid_axis(&mut hi_tiles, 1, sigma);
-    }
-
-    let mut lo_maps = vec![vec![Array2::<f32>::zeros((ly, lx)); nchan]; lz];
-    let mut hi_maps = lo_maps.clone();
-    for z in 0..lz {
-        for c in 0..nchan {
-            let source_z = if norm3d || lz == 1 { None } else { Some(z) };
-            let lo_tile = tile_plane(&lo_tiles, source_z, c, ny, nx);
-            let hi_tile = tile_plane(&hi_tiles, source_z, c, ny, nx);
-            lo_maps[z][c] = resize_image_2d(&lo_tile, ly, lx);
-            hi_maps[z][c] = resize_image_2d(&hi_tile, ly, lx);
-        }
+    // Smooth over z only when normalizing each plane separately.
+    if !norm3d && smooth3d > 0 && lz > 1 {
+        gaussian_filter1d(&mut lo_tiles, smooth3d as f64, 0);
+        gaussian_filter1d(&mut hi_tiles, smooth3d as f64, 0);
     }
 
     if !norm3d && lz > 1 {
-        if nchan > 1 {
-            return Err(CellposeError::Normalization(
-                "cannot use norm3D=False with tile_norm, sample is too sparse; set norm3D=True or tile_norm=0".into(),
-            ));
-        }
-        let mut min_denom = f32::INFINITY;
-        for z in 0..lz {
-            for c in 0..nchan {
-                for y in 0..ly {
-                    for x in 0..lx {
-                        min_denom = min_denom.min(hi_maps[z][c][[y, x]] - lo_maps[z][c][[y, x]]);
-                    }
-                }
+        for (z, mut plane) in out.outer_iter_mut().enumerate() {
+            let lo = resize_image_2d(&lo_tiles.index_axis(Axis(0), z).to_owned(), ly, lx);
+            let range = resize_image_2d(&hi_tiles.index_axis(Axis(0), z).to_owned(), ly, lx) - &lo;
+            if range.iter().any(|&r| r < 1e-3) {
+                return Err(CellposeError::Normalization(
+                    "cannot use norm3D=False with tile_norm, sample is too sparse; set norm3D=True or tile_norm=0".into(),
+                ));
             }
+            plane -= &lo;
+            plane /= &range;
         }
-        if min_denom < 1e-3 {
-            return Err(CellposeError::Normalization(
-                "cannot use norm3D=False with tile_norm, sample is too sparse; set norm3D=True or tile_norm=0".into(),
-            ));
-        }
+    } else {
+        // Same normalization for every plane, broadcast over z.
+        let mean_tiles = |tiles: &Array3<f32>| tiles.sum_axis(Axis(0)) / lz as f32;
+        let lo = resize_image_2d(&mean_tiles(&lo_tiles), ly, lx);
+        let range = resize_image_2d(&mean_tiles(&hi_tiles), ly, lx) - &lo;
+        out -= &lo;
+        out /= &range;
     }
 
-    let mut out = img.clone();
-    for z in 0..lz {
-        for y in 0..ly {
-            for x in 0..lx {
-                for c in 0..nchan {
-                    let lo = lo_maps[z][c][[y, x]];
-                    let hi = hi_maps[z][c][[y, x]];
-                    let denom = hi - lo;
-                    let v = if had_z {
-                        img[IxDyn(&[z, y, x, c])]
-                    } else {
-                        img[IxDyn(&[y, x, c])]
-                    };
-                    let normalized = if denom.abs() > 1e-6 {
-                        (v - lo) / denom
-                    } else {
-                        0.0
-                    };
-                    if had_z {
-                        out[IxDyn(&[z, y, x, c])] = normalized;
-                    } else {
-                        out[IxDyn(&[y, x, c])] = normalized;
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn smooth_tile_grid_axis(tiles: &mut Vec<Vec<Vec<Vec<f32>>>>, axis: usize, sigma: f32) {
-    if sigma <= 0.0 || tiles.is_empty() || tiles[0].is_empty() || tiles[0][0].is_empty() {
-        return;
-    }
-    let lz = tiles.len();
-    let ny = tiles[0].len();
-    let nx = tiles[0][0].len();
-    let nchan = tiles[0][0][0].len();
-    let src = tiles.clone();
-    let radius = (sigma * 3.0).ceil() as isize;
-    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
-    let mut sum = 0.0f32;
-    for k in -radius..=radius {
-        let v = (-(k * k) as f32 / (2.0 * sigma * sigma)).exp();
-        kernel.push(v);
-        sum += v;
-    }
-    for v in &mut kernel {
-        *v /= sum;
-    }
-
-    for z in 0..lz {
-        for y in 0..ny {
-            for x in 0..nx {
-                for c in 0..nchan {
-                    let mut acc = 0.0f32;
-                    for (ki, &kv) in kernel.iter().enumerate() {
-                        let offset = ki as isize - radius;
-                        let value = match axis {
-                            0 => src[clamp_index(z as isize + offset, lz)][y][x][c],
-                            1 => src[z][clamp_index(y as isize + offset, ny)][x][c],
-                            2 => src[z][y][clamp_index(x as isize + offset, nx)][c],
-                            _ => src[z][y][x][c],
-                        };
-                        acc += value * kv;
-                    }
-                    tiles[z][y][x][c] = acc;
-                }
-            }
-        }
-    }
-}
-
-fn fill_sparse_tiles(lo: &mut [Vec<Vec<f32>>], hi: &mut [Vec<Vec<f32>>], c: usize) {
-    let ny = lo.len();
-    let nx = lo[0].len();
-    let valid: Vec<(usize, usize)> = (0..ny)
-        .flat_map(|j| (0..nx).map(move |i| (j, i)))
-        .filter(|&(j, i)| hi[j][i][c] - lo[j][i][c] >= 1e-3)
-        .collect();
-    if valid.is_empty() {
-        for j in 0..ny {
-            for i in 0..nx {
-                lo[j][i][c] = 0.0;
-                hi[j][i][c] = 1.0;
-            }
-        }
-        return;
-    }
-    for j in 0..ny {
-        for i in 0..nx {
-            if hi[j][i][c] - lo[j][i][c] < 1e-3 {
-                let &(bj, bi) = valid
-                    .iter()
-                    .min_by_key(|&&(vj, vi)| {
-                        let dy = vj as isize - j as isize;
-                        let dx = vi as isize - i as isize;
-                        dy * dy + dx * dx
-                    })
-                    .unwrap();
-                lo[j][i][c] = lo[bj][bi][c];
-                hi[j][i][c] = hi[bj][bi][c];
-            }
-        }
-    }
-}
-
-fn tile_plane(
-    tiles: &[Vec<Vec<Vec<f32>>>],
-    z: Option<usize>,
-    c: usize,
-    ny: usize,
-    nx: usize,
-) -> Array2<f32> {
-    Array2::from_shape_fn((ny, nx), |(j, i)| {
-        if let Some(z) = z {
-            tiles[z][j][i][c]
-        } else {
-            let sum: f32 = tiles.iter().map(|zt| zt[j][i][c]).sum();
-            sum / tiles.len() as f32
-        }
+    Ok(if img.ndim() == 2 {
+        out.index_axis_move(Axis(0), 0).into_dyn()
+    } else {
+        out.into_dyn()
     })
+}
+
+/// Gaussian smoothing along one axis, matching `scipy.ndimage.gaussian_filter1d`
+/// defaults (`truncate=4.0`, `mode="reflect"`).
+fn gaussian_filter1d(arr: &mut Array3<f32>, sigma: f64, axis: usize) {
+    let radius = (4.0 * sigma + 0.5) as isize;
+    let mut kernel: Vec<f64> = (-radius..=radius)
+        .map(|k| (-0.5 * (k * k) as f64 / (sigma * sigma)).exp())
+        .collect();
+    let sum: f64 = kernel.iter().sum();
+    kernel.iter_mut().for_each(|v| *v /= sum);
+
+    for mut lane in arr.lanes_mut(Axis(axis)) {
+        let src = lane.to_vec();
+        let n = src.len() as isize;
+        for (i, dst) in lane.iter_mut().enumerate() {
+            let acc: f64 = kernel
+                .iter()
+                .enumerate()
+                .map(|(ki, &w)| {
+                    // Half-sample symmetric reflection: (d c b a | a b c d | d c b a)
+                    let idx = (i as isize + ki as isize - radius).rem_euclid(2 * n);
+                    w * src[idx.min(2 * n - 1 - idx) as usize] as f64
+                })
+                .sum();
+            *dst = acc as f32;
+        }
+    }
+}
+
+/// Fill tiles with a small range from the nearest tile with a usable range.
+fn fill_sparse_tiles(mut lo: ArrayViewMut2<f32>, mut hi: ArrayViewMut2<f32>) {
+    let is_sparse = |lo: f32, hi: f32| hi - lo < 1e-3;
+    let (valid, sparse): (Vec<_>, Vec<_>) = lo
+        .indexed_iter()
+        .map(|(idx, _)| idx)
+        .partition(|&idx| !is_sparse(lo[idx], hi[idx]));
+    if valid.is_empty() {
+        lo.fill(0.0);
+        hi.fill(1.0);
+        return;
+    }
+    for (j, i) in sparse {
+        let &nearest = valid
+            .iter()
+            .min_by_key(|&&(vj, vi)| vj.abs_diff(j).pow(2) + vi.abs_diff(i).pow(2))
+            .unwrap();
+        lo[(j, i)] = lo[nearest];
+        hi[(j, i)] = hi[nearest];
+    }
 }
 
 /// Generate a normalized 2D Gaussian kernel, matching Python `gaussian_kernel`.
@@ -2068,68 +1939,29 @@ pub fn gaussian_kernel(sigma: f32, ly: usize, lx: usize) -> Array2<f32> {
 }
 
 /// Smooth and/or sharpen an image, matching Python `smooth_sharpen_img`.
+///
+/// `img` is a single channel of shape `[Y, X]`, or `[Z, Y, X]` for a z-stack
+/// where each plane is filtered separately.
 pub fn smooth_sharpen_img(
     img: &ArrayD<f32>,
     smooth_radius: f32,
     sharpen_radius: f32,
-    is3d: bool,
 ) -> Result<ArrayD<f32>> {
-    let is1c = img.ndim() == 2 || (is3d && img.ndim() == 3);
-    let work = if img.ndim() == 2 {
-        img.view().insert_axis(Axis(2)).to_owned().into_dyn()
-    } else if is3d && img.ndim() == 3 {
-        img.view().insert_axis(Axis(3)).to_owned().into_dyn()
-    } else {
-        img.clone()
-    };
-
-    let mut out = smooth_sharpen_img_channels_last(&work, smooth_radius, sharpen_radius)?;
-    if is1c {
-        let last = out.ndim() - 1;
-        out = out.index_axis(Axis(last), 0).to_owned().into_dyn();
+    let mut out = single_channel_stack(img, "smooth_sharpen_img")?;
+    if smooth_radius <= 0.0 && sharpen_radius <= 0.0 {
+        return Ok(img.clone());
     }
-    Ok(out)
-}
-
-fn smooth_sharpen_img_channels_last(
-    img: &ArrayD<f32>,
-    smooth_radius: f32,
-    sharpen_radius: f32,
-) -> Result<ArrayD<f32>> {
-    let shape = img.shape();
-    let (lz, ly, lx, nchan, had_z) = match img.ndim() {
-        3 => (1, shape[0], shape[1], shape[2], false),
-        4 => (shape[0], shape[1], shape[2], shape[3], true),
-        _ => {
-            return Err(CellposeError::Normalization(
-                "smooth/sharpen requires YXC or ZYXC input".into(),
-            ));
-        }
-    };
-    let mut out = img.clone();
+    let (_, ly, lx) = out.dim();
     let kernel = smooth_sharpen_kernel(smooth_radius, sharpen_radius, ly, lx);
-    for z in 0..lz {
-        for c in 0..nchan {
-            let plane = Array2::from_shape_fn((ly, lx), |(y, x)| {
-                if had_z {
-                    img[IxDyn(&[z, y, x, c])]
-                } else {
-                    img[IxDyn(&[y, x, c])]
-                }
-            });
-            let filtered = circular_filter_fftshift(&plane, &kernel);
-            for y in 0..ly {
-                for x in 0..lx {
-                    if had_z {
-                        out[IxDyn(&[z, y, x, c])] = filtered[[y, x]];
-                    } else {
-                        out[IxDyn(&[y, x, c])] = filtered[[y, x]];
-                    }
-                }
-            }
-        }
+    for mut plane in out.outer_iter_mut() {
+        let filtered = circular_filter_fftshift(&plane.to_owned(), &kernel);
+        plane.assign(&filtered);
     }
-    Ok(out)
+    Ok(if img.ndim() == 2 {
+        out.index_axis_move(Axis(0), 0).into_dyn()
+    } else {
+        out.into_dyn()
+    })
 }
 
 fn gaussian_kernel_coords(ly: usize, len: usize) -> Vec<f32> {
@@ -2685,15 +2517,121 @@ mod tests {
         assert_eq!(resized[[3, 3]], 30.0);
     }
 
+    /// Stack used by `tests/fixtures/normalize_img_reference.json`
+    /// (Z=3, Y=9, X=10, C=3); the last channel is flat.
+    fn normalize_reference_stack() -> ArrayD<f32> {
+        ArrayD::from_shape_fn(IxDyn(&[3, 9, 10, 3]), |i| {
+            let (z, y, x, c) = (i[0], i[1], i[2], i[3]);
+            if c == 2 {
+                5.0
+            } else {
+                (z * 37 + y * y * 5 + x * 11 + (x * y * (c + 1)) % 13 * 7 + c * 29) as f32
+            }
+        })
+    }
+
     #[test]
-    fn test_normalize99_tile_multichannel_stack_norm3d_false_errors_like_python() {
-        let img = ArrayD::from_shape_fn(IxDyn(&[2, 4, 4, 2]), |idx| {
-            (idx[0] * 100 + idx[1] * 10 + idx[2] + idx[3]) as f32
-        });
-        let err = normalize99_tile(&img, 2, 1.0, 99.0, 0.1, false, 1, true).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("cannot use norm3D=False with tile_norm"));
+    fn test_normalize_img_matches_python_reference() {
+        let reference: std::collections::BTreeMap<String, Vec<f32>> = serde_json::from_str(
+            include_str!("../tests/fixtures/normalize_img_reference.json"),
+        )
+        .unwrap();
+        let stack = normalize_reference_stack();
+        let plane = stack.index_axis(Axis(0), 0).to_owned();
+        let tile = NormalizeParams {
+            tile_norm_blocksize: 4,
+            ..Default::default()
+        };
+        let cases = [
+            ("tile2d", &plane, tile.clone()),
+            ("tile3d_norm3d", &stack, tile.clone()),
+            (
+                "tile3d_perplane",
+                &stack,
+                NormalizeParams {
+                    norm3d: false,
+                    ..tile.clone()
+                },
+            ),
+            (
+                "tile3d_perplane_smooth",
+                &stack,
+                NormalizeParams {
+                    norm3d: false,
+                    tile_norm_smooth3d: 1,
+                    ..tile.clone()
+                },
+            ),
+            (
+                "sharpen",
+                &plane,
+                NormalizeParams {
+                    sharpen_radius: 3.0,
+                    smooth_radius: 1.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "plane",
+                &stack,
+                NormalizeParams {
+                    norm3d: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "tile_invert",
+                &plane,
+                NormalizeParams {
+                    invert: true,
+                    ..tile.clone()
+                },
+            ),
+        ];
+        assert_eq!(cases.len(), reference.len());
+        for (name, img, params) in cases {
+            let got = normalize_img(img, &params).unwrap();
+            let want = &reference[name];
+            assert_eq!(got.len(), want.len(), "{name}");
+            for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                assert!((g - w).abs() < 1e-4, "{name}[{i}]: got {g}, want {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_normalize_img_disabled_returns_input_and_rejects_invert() {
+        let img = normalize_reference_stack();
+        let mut params = NormalizeParams {
+            normalize: false,
+            lowhigh: Some(vec![0.0, 10.0]),
+            sharpen_radius: 3.0,
+            tile_norm_blocksize: 4,
+            ..Default::default()
+        };
+        assert_eq!(normalize_img(&img, &params).unwrap(), img);
+        params.invert = true;
+        assert!(normalize_img(&img, &params).is_err());
+    }
+
+    #[test]
+    fn test_normalize_img_rejects_unordered_lowhigh() {
+        let img = normalize_reference_stack();
+        for lowhigh in [vec![5.0, 5.0], vec![0.0, 1.0, 2.0, 1.0, 0.0, 1.0]] {
+            let params = NormalizeParams {
+                lowhigh: Some(lowhigh),
+                ..Default::default()
+            };
+            let err = normalize_img(&img, &params).unwrap_err();
+            assert!(err.to_string().contains("lower bound"));
+        }
+    }
+
+    #[test]
+    fn test_single_channel_filters_reject_channel_stacks() {
+        let img = normalize_reference_stack();
+        assert!(normalize99_tile(&img, 4, 1.0, 99.0, 0.1, true, 0).is_err());
+        assert!(smooth_sharpen_img(&img, 1.0, 3.0).is_err());
     }
 
     #[test]
