@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::time::Instant;
 
-use candle_core::{DType, Device, Result, Shape, Tensor};
+use candle_core::{DType, Device, Result, Shape, Tensor, D};
 use candle_nn::var_builder::SimpleBackend;
 use candle_nn::{Init, Module, VarBuilder};
 use candle_transformers::models::segment_anything::image_encoder::{
@@ -382,13 +382,245 @@ impl Default for TransformerConfig {
     }
 }
 
+/// SAM image encoder, either Candle's fused inference version or one that
+/// supports backpropagation.
+enum Encoder {
+    Inference(ImageEncoderViT),
+    Trainable(TrainableEncoder),
+}
+
+impl Encoder {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Inference(encoder) => encoder.forward(x),
+            Self::Trainable(encoder) => encoder.forward(x),
+        }
+    }
+
+    fn forward_with_timing(
+        &self,
+        x: &Tensor,
+        timing: &mut ImageEncoderViTTiming,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Inference(encoder) => encoder.forward_with_timing(x, timing),
+            Self::Trainable(encoder) => encoder.forward(x),
+        }
+    }
+}
+
+struct TrainableEncoderConfig {
+    grid: usize,
+    patch_size: usize,
+    in_chans: usize,
+    embed_dim: usize,
+    depth: usize,
+    num_heads: usize,
+    out_chans: usize,
+}
+
+/// The SAM encoder with global attention, written with differentiable ops only.
+///
+/// Candle's `ImageEncoderViT` uses fused layer-norm, softmax and
+/// relative-position kernels that have no backward pass, which silently drops
+/// gradients when training through it.
+struct TrainableEncoder {
+    patch_embed: candle_nn::Conv2d,
+    pos_embed: Tensor,
+    blocks: Vec<TrainableBlock>,
+    neck_conv1: candle_nn::Conv2d,
+    neck_norm1: AffineNorm,
+    neck_conv2: candle_nn::Conv2d,
+    neck_norm2: AffineNorm,
+}
+
+struct TrainableBlock {
+    norm1: AffineNorm,
+    qkv: candle_nn::Linear,
+    proj: candle_nn::Linear,
+    rel_pos_h: Tensor,
+    rel_pos_w: Tensor,
+    norm2: AffineNorm,
+    lin1: candle_nn::Linear,
+    lin2: candle_nn::Linear,
+    num_heads: usize,
+}
+
+/// Layer norm over the last dimension built from differentiable ops.
+struct AffineNorm {
+    weight: Tensor,
+    bias: Tensor,
+}
+
+impl AffineNorm {
+    fn new(dim: usize, vb: VarBuilder) -> Result<Self> {
+        Ok(Self {
+            weight: vb.get(dim, "weight")?,
+            bias: vb.get(dim, "bias")?,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let x = x.broadcast_sub(&x.mean_keepdim(D::Minus1)?)?;
+        let std = (x.sqr()?.mean_keepdim(D::Minus1)? + 1e-6)?.sqrt()?;
+        x.broadcast_div(&std)?
+            .broadcast_mul(&self.weight)?
+            .broadcast_add(&self.bias)
+    }
+
+    /// Normalize the channels of an NCHW tensor.
+    fn forward_nchw(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward(&x.permute((0, 2, 3, 1))?)?
+            .permute((0, 3, 1, 2))?
+            .contiguous()
+    }
+}
+
+impl TrainableBlock {
+    fn new(cfg: &TrainableEncoderConfig, vb: VarBuilder) -> Result<Self> {
+        let dim = cfg.embed_dim;
+        let rel_pos_shape = (2 * cfg.grid - 1, dim / cfg.num_heads);
+        let attn = vb.pp("attn");
+        Ok(Self {
+            norm1: AffineNorm::new(dim, vb.pp("norm1"))?,
+            qkv: candle_nn::linear(dim, 3 * dim, attn.pp("qkv"))?,
+            proj: candle_nn::linear(dim, dim, attn.pp("proj"))?,
+            rel_pos_h: attn.get(rel_pos_shape, "rel_pos_h")?,
+            rel_pos_w: attn.get(rel_pos_shape, "rel_pos_w")?,
+            norm2: AffineNorm::new(dim, vb.pp("norm2"))?,
+            lin1: candle_nn::linear(dim, 4 * dim, vb.pp("mlp.lin1"))?,
+            lin2: candle_nn::linear(4 * dim, dim, vb.pp("mlp.lin2"))?,
+            num_heads: cfg.num_heads,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let x = (x + self.attention(&self.norm1.forward(x)?)?)?;
+        let hidden = self.lin1.forward(&self.norm2.forward(&x)?)?.gelu_erf()?;
+        x + self.lin2.forward(&hidden)?
+    }
+
+    fn attention(&self, x: &Tensor) -> Result<Tensor> {
+        let (batch, h, w, dim) = x.dims4()?;
+        let (heads, tokens) = (batch * self.num_heads, h * w);
+        let head_dim = dim / self.num_heads;
+        let qkv = self
+            .qkv
+            .forward(&x.reshape((batch, tokens, dim))?)?
+            .reshape((batch, tokens, 3, self.num_heads, head_dim))?
+            .permute((2, 0, 3, 1, 4))?
+            .reshape((3, heads, tokens, head_dim))?;
+        let part = |i: usize| qkv.narrow(0, i, 1)?.squeeze(0)?.contiguous();
+        let (q, k, v) = (part(0)?, part(1)?, part(2)?);
+
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let attn = (&q * scale)?.matmul(&k.t()?.contiguous()?)?;
+
+        // Decomposed relative positions: bhwc,hkc->bhwk and bhwc,wkc->bhwk.
+        let r_h = relative_positions(&self.rel_pos_h, h)?.t()?.contiguous()?;
+        let r_w = relative_positions(&self.rel_pos_w, w)?.t()?.contiguous()?;
+        let q = q.reshape((heads, h, w, head_dim))?;
+        let rel_h = q
+            .transpose(0, 1)?
+            .reshape((h, heads * w, head_dim))?
+            .matmul(&r_h)?
+            .reshape((h, heads, w, h))?
+            .transpose(0, 1)?;
+        let rel_w = q
+            .permute((2, 0, 1, 3))?
+            .reshape((w, heads * h, head_dim))?
+            .matmul(&r_w)?
+            .reshape((w, heads, h, w))?
+            .permute((1, 2, 0, 3))?;
+        let rel = rel_h.unsqueeze(4)?.broadcast_add(&rel_w.unsqueeze(3)?)?;
+        let attn = (attn + rel.reshape((heads, tokens, tokens))?)?;
+
+        let out = candle_nn::ops::softmax(&attn, D::Minus1)?
+            .matmul(&v)?
+            .reshape((batch, self.num_heads, tokens, head_dim))?
+            .transpose(1, 2)?
+            .reshape((batch, tokens, dim))?;
+        self.proj.forward(&out)?.reshape((batch, h, w, dim))
+    }
+}
+
+/// Gather `[size, size, head_dim]` embeddings for all query/key offsets.
+fn relative_positions(table: &Tensor, size: usize) -> Result<Tensor> {
+    if table.dim(0)? != 2 * size - 1 {
+        candle_core::bail!(
+            "relative-position table of length {} does not fit {size} tokens",
+            table.dim(0)?
+        );
+    }
+    let index: Vec<u32> = (0..size)
+        .flat_map(|q| (0..size).map(move |k| (q + size - 1 - k) as u32))
+        .collect();
+    let index = Tensor::from_vec(index, size * size, table.device())?;
+    table
+        .index_select(&index, 0)?
+        .reshape((size, size, table.dim(1)?))
+}
+
+impl TrainableEncoder {
+    fn new(cfg: TrainableEncoderConfig, vb: VarBuilder) -> Result<Self> {
+        let patch_cfg = candle_nn::Conv2dConfig {
+            stride: cfg.patch_size,
+            ..Default::default()
+        };
+        let neck_cfg = candle_nn::Conv2dConfig {
+            padding: 1,
+            ..Default::default()
+        };
+        let (dim, out) = (cfg.embed_dim, cfg.out_chans);
+        Ok(Self {
+            patch_embed: candle_nn::conv2d(
+                cfg.in_chans,
+                dim,
+                cfg.patch_size,
+                patch_cfg,
+                vb.pp("patch_embed.proj"),
+            )?,
+            pos_embed: vb.get((1, cfg.grid, cfg.grid, dim), "pos_embed")?,
+            blocks: (0..cfg.depth)
+                .map(|i| TrainableBlock::new(&cfg, vb.pp(format!("blocks.{i}"))))
+                .collect::<Result<_>>()?,
+            neck_conv1: candle_nn::conv2d_no_bias(
+                dim,
+                out,
+                1,
+                Default::default(),
+                vb.pp("neck.0"),
+            )?,
+            neck_norm1: AffineNorm::new(out, vb.pp("neck.1"))?,
+            neck_conv2: candle_nn::conv2d_no_bias(out, out, 3, neck_cfg, vb.pp("neck.2"))?,
+            neck_norm2: AffineNorm::new(out, vb.pp("neck.3"))?,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut x = self
+            .patch_embed
+            .forward(x)?
+            .permute((0, 2, 3, 1))?
+            .broadcast_add(&self.pos_embed)?;
+        for block in &self.blocks {
+            x = block.forward(&x)?;
+        }
+        let x = x.permute((0, 3, 1, 2))?.contiguous()?;
+        let x = self
+            .neck_norm1
+            .forward_nchw(&self.neck_conv1.forward(&x)?)?;
+        self.neck_norm2.forward_nchw(&self.neck_conv2.forward(&x)?)
+    }
+}
+
 /// Cellpose-SAM transformer model.
 ///
 /// Architecture: SAM ImageEncoderViT + custom readout head.
 /// - Encoder: ViT with global attention in all blocks
 /// - Readout: Conv2d(256, nout*ps², 1) → ConvTranspose2d(W2, stride=ps)
 pub struct Transformer {
-    encoder: ImageEncoderViT,
+    encoder: Encoder,
     out: candle_nn::Conv2d,
     w2: Tensor,
     pub diam_labels: f32,
@@ -447,6 +679,25 @@ impl Transformer {
         Self::new_with_dtype_state(config, vb, dtype, dtype)
     }
 
+    /// Build a model whose forward pass supports backpropagation.
+    pub fn new_for_training(config: &TransformerConfig, vb: VarBuilder) -> Result<Self> {
+        let dtype = vb.dtype();
+        let bb = config.backbone;
+        let encoder = Encoder::Trainable(TrainableEncoder::new(
+            TrainableEncoderConfig {
+                grid: config.bsize / config.ps,
+                patch_size: config.ps,
+                in_chans: 3,
+                embed_dim: bb.embed_dim(),
+                depth: bb.depth(),
+                num_heads: bb.num_heads(),
+                out_chans: 256,
+            },
+            vb.pp("encoder"),
+        )?);
+        Self::with_encoder(config, vb, encoder, dtype, dtype)
+    }
+
     fn new_with_dtype_state(
         config: &TransformerConfig,
         vb: VarBuilder,
@@ -455,7 +706,6 @@ impl Transformer {
     ) -> Result<Self> {
         let bb = config.backbone;
         let ps = config.ps;
-        let nout = config.nout;
         let bsize = config.bsize;
         let img_size = bsize;
 
@@ -477,6 +727,24 @@ impl Transformer {
             &global_attn_indexes,
             vb.pp("encoder"),
         )?;
+        Self::with_encoder(
+            config,
+            vb,
+            Encoder::Inference(encoder),
+            requested_dtype,
+            execution_dtype,
+        )
+    }
+
+    fn with_encoder(
+        config: &TransformerConfig,
+        vb: VarBuilder,
+        encoder: Encoder,
+        requested_dtype: DType,
+        execution_dtype: DType,
+    ) -> Result<Self> {
+        let ps = config.ps;
+        let nout = config.nout;
 
         // Readout head: Conv2d(256, nout * ps², kernel=1)
         let out = candle_nn::conv2d(256, nout * ps * ps, 1, Default::default(), vb.pp("out"))?;
@@ -1273,7 +1541,7 @@ pub fn load_model_for_training(
     // Build model from VarMap
     let loaded = var_map.all_vars().len();
     let vb = candle_nn::VarBuilder::from_varmap(&var_map, DType::F32, device);
-    let net = Transformer::new(config, vb)?;
+    let net = Transformer::new_for_training(config, vb)?;
     if var_map.all_vars().len() != loaded {
         candle_core::bail!("model requested tensors that are not in the checkpoint manifest");
     }
@@ -2058,5 +2326,100 @@ mod tests {
         let total = vars.len();
         drop(vars);
         assert_eq!(trainable_vars(&var_map).len(), total - 3);
+    }
+
+    #[test]
+    fn trainable_encoder_matches_inference_and_has_correct_gradients() {
+        let dev = Device::Cpu;
+        let (grid, ps, dim, heads, out) = (4, 2, 8, 2, 4);
+        let var_map = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&var_map, DType::F32, &dev);
+        let reference = ImageEncoderViT::new(
+            grid * ps,
+            ps,
+            3,
+            dim,
+            2,
+            heads,
+            out,
+            true,
+            true,
+            true,
+            0,
+            &[0, 1],
+            vb.clone(),
+        )
+        .unwrap();
+        // Deterministic pseudo-random values.
+        let mut seed = 1u32;
+        let mut values = |shape: &Shape, scale: f32| {
+            let data: Vec<f32> = (0..shape.elem_count())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 16) as f32 / 65536.0 - 0.5) * scale
+                })
+                .collect();
+            Tensor::from_vec(data, shape, &dev).unwrap()
+        };
+        let mut vars: Vec<_> = var_map
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, var)| (name.clone(), var.clone()))
+            .collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, var) in &vars {
+            var.set(&values(var.shape(), 1.0)).unwrap();
+        }
+        let encoder = TrainableEncoder::new(
+            TrainableEncoderConfig {
+                grid,
+                patch_size: ps,
+                in_chans: 3,
+                embed_dim: dim,
+                depth: 2,
+                num_heads: heads,
+                out_chans: out,
+            },
+            vb,
+        )
+        .unwrap();
+        let x = values(&Shape::from((2, 3, grid * ps, grid * ps)), 2.0);
+        let want = reference.forward(&x).unwrap();
+        let got = encoder.forward(&x).unwrap();
+        let diff = (&got - &want).unwrap().abs().unwrap().max_all().unwrap();
+        assert!(diff.to_scalar::<f32>().unwrap() < 1e-4);
+
+        // The fixed W2 deconvolution sits between the encoder and the loss.
+        let w2 = values(&Shape::from((out, 1, ps, ps)), 1.0);
+        let target = values(&Shape::from((2, 1, grid * ps, grid * ps)), 2.0);
+        let loss = || {
+            let y = encoder.forward(&x).unwrap();
+            let y = y.conv_transpose2d(&w2, 0, 0, ps, 1).unwrap();
+            (y - &target).unwrap().sqr().unwrap().sum_all().unwrap()
+        };
+        let grads = loss().backward().unwrap();
+        for (name, var) in &vars {
+            let grad = grads
+                .get(var)
+                .unwrap_or_else(|| panic!("no gradient for {name}"));
+            let original = var.as_tensor().copy().unwrap();
+            let direction = values(var.shape(), 2.0);
+            let step = 2e-3;
+            let shifted = |sign: f64| {
+                let delta = (&direction * (sign * step)).unwrap();
+                var.set(&(&original + delta).unwrap()).unwrap();
+                loss().to_scalar::<f32>().unwrap() as f64
+            };
+            let numeric = (shifted(1.0) - shifted(-1.0)) / (2.0 * step);
+            var.set(&original).unwrap();
+            let auto = (grad * &direction).unwrap().sum_all().unwrap();
+            let auto = auto.to_scalar::<f32>().unwrap() as f64;
+            assert!(
+                (numeric - auto).abs() < 0.05 * numeric.abs().max(1.0),
+                "{name}: numeric {numeric}, autograd {auto}"
+            );
+        }
     }
 }
