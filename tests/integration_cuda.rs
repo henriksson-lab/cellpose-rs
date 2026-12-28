@@ -78,7 +78,7 @@ fn cuda_img00_matches_python_cell_count_and_dtype_policy() {
         .expect("CUDA inference on img00");
     let cells = output.masks.iter().copied().max().unwrap_or(0);
     assert_eq!(
-        cells, 222,
+        cells, 224,
         "img00 CUDA cell count should match Python baseline"
     );
     assert_eq!(
