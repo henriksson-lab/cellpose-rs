@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use candle_core::{bail, DType, Device, Result, Tensor, D};
-use candle_nn::{LayerNorm, Linear, Module};
+use candle_nn::{rotary_emb, LayerNorm, Linear, Module};
 
 use crate::network::{
     load_cp_dino_required_checkpoint_tensors_f32, ModelFamily, OwnedCheckpointTensor,
@@ -63,7 +63,7 @@ struct Rope {
 }
 
 impl Rope {
-    /// Sine and cosine for all tokens, `[5 + height * width, head_dim]`.
+    /// Sine and cosine for all tokens, `[5 + height * width, head_dim / 2]`.
     ///
     /// The prefix tokens are not rotated, which an angle of zero expresses.
     fn sincos(&self, grid: (usize, usize), device: &Device) -> Result<(Tensor, Tensor)> {
@@ -74,7 +74,7 @@ impl Rope {
             }
         }
         let (sin, cos) = self.tables(grid);
-        let shape = (PREFIX_TOKENS + grid.0 * grid.1, self.head_dim);
+        let shape = (PREFIX_TOKENS + grid.0 * grid.1, self.head_dim / 2);
         let sin = Tensor::from_vec(sin, shape, device)?;
         let cos = Tensor::from_vec(cos, shape, device)?;
         *cache = Some((grid, sin.clone(), cos.clone()));
@@ -82,8 +82,8 @@ impl Rope {
     }
 
     fn tables(&self, (height, width): (usize, usize)) -> (Vec<f32>, Vec<f32>) {
-        let mut sin = vec![0f32; PREFIX_TOKENS * self.head_dim];
-        let mut cos = vec![1f32; PREFIX_TOKENS * self.head_dim];
+        let mut sin = vec![0f32; PREFIX_TOKENS * self.head_dim / 2];
+        let mut cos = vec![1f32; PREFIX_TOKENS * self.head_dim / 2];
         let coord = |i: usize, n: usize| 2.0 * ((i as f64 + 0.5) / n as f64) - 1.0;
         for y in 0..height {
             for x in 0..width {
@@ -95,23 +95,12 @@ impl Rope {
                             .map(move |p| 2.0 * std::f64::consts::PI * c / f64::from(*p))
                     })
                     .collect();
-                for _ in 0..2 {
-                    sin.extend(angles.iter().map(|a| a.sin() as f32));
-                    cos.extend(angles.iter().map(|a| a.cos() as f32));
-                }
+                sin.extend(angles.iter().map(|a| a.sin() as f32));
+                cos.extend(angles.iter().map(|a| a.cos() as f32));
             }
         }
         (sin, cos)
     }
-}
-
-/// `x * cos + rotate_half(x) * sin` over the last dimension.
-fn apply_rope(x: &Tensor, sin: &Tensor, cos: &Tensor) -> Result<Tensor> {
-    let half = x.dim(D::Minus1)? / 2;
-    let x1 = x.narrow(D::Minus1, 0, half)?;
-    let x2 = x.narrow(D::Minus1, half, half)?;
-    let rotated = Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)?;
-    x.broadcast_mul(cos)? + rotated.broadcast_mul(sin)?
 }
 
 /// Scaled dot-product attention over `[heads, tokens, head_dim]` tensors.
@@ -178,7 +167,7 @@ impl Block {
         record(timing, &qkv, &mut t0, |t| &mut t.cpdino_qkv_s)?;
 
         // Queries and keys are neighbours in memory and get the same rotation.
-        let qk = apply_rope(&qkv.narrow(0, 0, 2)?, sin, cos)?;
+        let qk = rotary_emb::rope(&qkv.narrow(0, 0, 2)?, cos, sin)?;
         record(timing, &qk, &mut t0, |t| &mut t.cpdino_rope_s)?;
 
         let values = attention(&qk.get(0)?, &qk.get(1)?, &qkv.get(2)?)?;
@@ -440,11 +429,11 @@ mod tests {
     fn rope_rotates_patches_but_not_prefix_tokens() -> Result<()> {
         let dev = Device::Cpu;
         let (sin, cos) = rope().sincos((2, 3), &dev)?;
-        let x = Tensor::randn(0f32, 1., (4, PREFIX_TOKENS + 6, 8), &dev)?;
-        let y = apply_rope(&x, &sin, &cos)?;
+        let x = Tensor::randn(0f32, 1., (1, 4, PREFIX_TOKENS + 6, 8), &dev)?;
+        let y = rotary_emb::rope(&x, &cos, &sin)?;
 
         let prefix = |t: &Tensor| {
-            t.narrow(1, 0, PREFIX_TOKENS)?
+            t.narrow(2, 0, PREFIX_TOKENS)?
                 .flatten_all()?
                 .to_vec1::<f32>()
         };
@@ -459,7 +448,7 @@ mod tests {
         let tau = std::f32::consts::TAU;
         let half = [-0.5, -0.05, -2.0 / 3.0, -0.2 / 3.0].map(|c: f32| (tau * c).sin());
         for (i, value) in row.iter().enumerate() {
-            assert!((value - half[i % 4]).abs() < 1e-6, "{i}: {value}");
+            assert!((value - half[i]).abs() < 1e-6, "{i}: {value}");
         }
         Ok(())
     }
@@ -469,7 +458,7 @@ mod tests {
         let rope = rope();
         for grid in [(2, 3), (2, 3), (3, 2), (4, 4)] {
             let (sin, _) = rope.sincos(grid, &Device::Cpu)?;
-            assert_eq!(sin.dims(), [PREFIX_TOKENS + grid.0 * grid.1, 8]);
+            assert_eq!(sin.dims(), [PREFIX_TOKENS + grid.0 * grid.1, 4]);
             assert_eq!(sin.flatten_all()?.to_vec1::<f32>()?, rope.tables(grid).0);
         }
         Ok(())
