@@ -2,6 +2,7 @@
 
 Rust translation of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
 
+* 2026-12-29: Updated to Burn 0.23.0-pre.4 and the latest Candle, using our forks. CPDINO is faster on GPU
 * 2026-12-29: Version 0.2.0. Updated to Cellpose v4.3 (upstream commit 9a86c9a). Audit for bugs, UB and panics, with major fixes to training, TIFF reading and evaluation modes; retrain any models trained with earlier versions
 * 2026-08-23: Update to latest cellpose. Rewritten for latest Burn. Burn needs upstream patching for performance, so for now linking to my fork. Still await PRs to Candle to be accepted
 * 2026-06-28: Vendored candle with 3d support
@@ -309,35 +310,44 @@ orig-cellpose/       # Original Python cellpose (reference)
 
 ## Benchmarks
 
-Measured 2026-12-29 with version 0.2.0 against Python Cellpose v4.3 (`9a86c9a`,
-PyTorch 2.9.0). Times are the median evaluation time for one image, after one
-warmup pass (5 runs on GPU, 3 on CPU). A ratio above 1 means Rust is slower or
-uses more memory.
+Measured 2026-12-29 at commit `018c3cd` (Burn 0.23.0-pre.4) against Python
+Cellpose v4.3 (`9a86c9a`, PyTorch 2.9.0). Rust and Python took turns over three
+rounds on a heavily loaded shared machine (load average 105-120 on 40 threads),
+so absolute times are inflated. Times are the median evaluation time for one
+image after a warmup pass. A ratio above 1 means Rust is slower or uses more
+memory; the range is the lowest and highest ratio of the three rounds.
 
-| Model | Device | Rust backend | Rust time | Python time | Time ratio | Rust peak RSS | Python peak RSS | RSS ratio | Cells Rust/Python |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cpsam_v2` | GPU | Candle | 0.21s | 0.19s | 1.11x | 1610 MiB | 2136 MiB | 0.75x | 44/44 |
-| `cpsam` | GPU | Candle | 0.22s | 0.19s | 1.15x | 1610 MiB | 2136 MiB | 0.75x | 44/44 |
-| `cpdino` | GPU | Burn CUDA | 0.85s | 0.34s | 2.50x | 2151 MiB | 2107 MiB | 1.02x | 44/44 |
-| `cpdino-vitb` | GPU | Burn CUDA | 0.38s | 0.16s | 2.39x | 1263 MiB | 1485 MiB | 0.85x | 40/40 |
-| `cpsam_v2` | CPU | Candle | 9.33s | 2.65s | 3.52x | 1400 MiB | 3106 MiB | 0.45x | 44/44 |
-| `cpsam` | CPU | Candle | 9.59s | 2.70s | 3.56x | 1392 MiB | 3107 MiB | 0.45x | 44/44 |
-| `cpdino` | CPU | Burn Flex | 17.25s | 2.92s | 5.90x | 3268 MiB | 3073 MiB | 1.06x | 44/44 |
-| `cpdino-vitb` | CPU | Burn Flex | 6.37s | 1.14s | 5.58x | 1246 MiB | 1471 MiB | 0.85x | 40/40 |
+GPU, 15 runs each:
 
-The mask foreground was identical to Python in every row.
+| Model | Rust backend | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpsam_v2` | Candle | 0.25s | 0.25s | 0.99x (0.87-1.04) | 1669 MiB | 2142 MiB | 44/44 |
+| `cpsam` | Candle | 0.25s | 0.26s | 0.97x (0.77-0.98) | 1673 MiB | 2143 MiB | 44/44 |
+| `cpdino` | Burn CUDA | 0.65s | 0.40s | 1.61x (1.44-1.71) | 2122 MiB | 2112 MiB | 44/44 |
+| `cpdino-vitb` | Burn CUDA | 0.33s | 0.20s | 1.65x (1.32-1.75) | 1302 MiB | 1493 MiB | 40/40 |
 
+CPU, both limited to 8 threads, 3 runs each. These are **rough**: the rounds
+disagree too much to rank Rust and Python reliably.
+
+| Model | Rust backend | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpsam_v2` | Candle | 6.48s | 4.82s | 1.35x (0.78-2.01) | 1397 MiB | 3098 MiB | 44/44 |
+| `cpsam` | Candle | 6.73s | 7.22s | 0.93x (0.47-1.12) | 1395 MiB | 3095 MiB | 44/44 |
+| `cpdino` | Burn Flex | 11.19s | 7.49s | 1.49x (1.17-1.49) | 2638 MiB | 3061 MiB | 44/44 |
+| `cpdino-vitb` | Burn Flex | 4.84s | 2.82s | 1.71x (0.81-2.45) | 963 MiB | 1477 MiB | 40/40 |
+
+The mask foreground was identical to Python in every round.
+
+- On a lightly loaded machine using all cores, Python is likely further ahead on
+  CPU: an earlier build, before the CPU tuning and the Burn update, was 3.5-5.9x
+  slower there. That setup has not been measured again.
 - Image: `demodata/demo_images/img08.png` (210 x 153 pixels), `--diameter 30`,
   batch size 8, F32. This is a small image; ratios may differ on larger ones.
 - Hardware: Quadro RTX 5000 and 2.0 GHz Xeon Gold 6138. Rust used CUDA 13.4,
   PyTorch its bundled CUDA 12.8. RSS is host memory, not GPU memory.
-- The machine was shared with other jobs (load average about 10-20 of 40
-  threads), so treat the CPU times as approximate.
 - CPDINO on CPU was built with `--features burn-flex-x86-v4-rayon` (needs AVX-512).
-- The first Burn CUDA run is much slower than these times, because it compiles
-  and tunes GPU kernels.
-- Earlier published ratios came partly from single runs without warmup and are
-  not comparable with this table.
+- The first Burn CUDA run compiles and tunes GPU kernels. It is much slower and
+  can use more memory (4.0 GiB for `cpdino`); that peak is left out of the table.
 
 ### Running the benchmarks
 
