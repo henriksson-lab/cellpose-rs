@@ -2933,7 +2933,11 @@ mod tests {
         assert_eq!(weights.family, ModelFamily::CpdinoVitl);
         assert!(weights.tensor("encoder.cls_token").is_some());
         assert!(weights.tensor("encoder.neck.0.weight").is_none());
-        assert_eq!(weights.required_len(), cp_dino_core_weight_names().len());
+        // The fake checkpoint also carries the optional patch norm.
+        assert_eq!(
+            weights.required_len(),
+            cp_dino_core_weight_names().len() + 2
+        );
     }
 
     #[test]
