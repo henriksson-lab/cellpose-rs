@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import shlex
+import statistics
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -47,7 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cargo", default=os.environ.get("CARGO", "cargo +1.98.0"))
     parser.add_argument("--cargo-target-dir", default=os.environ.get("CARGO_TARGET_DIR"))
     parser.add_argument("--python-cache-dir", type=Path, default=Path(".tmp/benchmark-python"))
-    parser.add_argument("--cuda-root", default=os.environ.get("CUDA_ROOT", "/usr/local/cuda-12.8"))
+    parser.add_argument("--cuda-root", default=os.environ.get("CUDA_ROOT", "/usr/local/cuda-13.4"))
     parser.add_argument("--cuda-compute-cap", default=os.environ.get("CUDA_COMPUTE_CAP", "75"))
     parser.add_argument("--rust-cpu-features", default="")
     parser.add_argument("--rust-cuda-features", default="cuda")
@@ -207,7 +208,7 @@ def run_rust(args: argparse.Namespace, model: str, device: str, repo: Path) -> d
         env["CUDA_HOME"] = args.cuda_root
         env["CUDA_PATH"] = args.cuda_root
         env["CUDA_COMPUTE_CAP"] = args.cuda_compute_cap
-        env["CUDARC_CUDA_VERSION"] = cuda_version_env_value(args.cuda_root)
+        env.setdefault("CUDARC_CUDA_VERSION", cuda_version_env_value(args.cuda_root))
         env["PATH"] = f"{args.cuda_root}/bin:{env.get('PATH', '')}"
         env["LD_LIBRARY_PATH"] = f"{args.cuda_root}/lib64:{env.get('LD_LIBRARY_PATH', '')}"
     status, error = run_command(command, env, repo, args.timeout)
@@ -219,8 +220,11 @@ def cuda_version_env_value(cuda_root: str) -> str:
     parts = version.split(".", 1)
     if len(parts) == 2 and all(part.isdigit() for part in parts):
         major, minor = parts
+        if int(major) == 13:
+            # cudarc lags behind new 13.x toolkits; its 13.0 bindings work with them.
+            return "13000"
         return f"{int(major)}0{int(minor)}0"
-    return "12080"
+    return "13000"
 
 
 def run_python(args: argparse.Namespace, model: str, device: str, repo: Path) -> dict[str, Any]:
@@ -296,10 +300,16 @@ def load_run_result(
     return {"status": status, "error": error, "backend": backend, "features": features}
 
 
-def total_eval(summary: dict[str, Any]) -> float | None:
+def image_eval(summary: dict[str, Any]) -> float | None:
+    """Mean over images of each image's median evaluation time across runs."""
     if summary.get("status") != "ok":
         return None
-    return float(summary.get("total_eval_s", 0.0))
+    times: dict[str, list[float]] = {}
+    for image in summary.get("images", []):
+        times.setdefault(image["path"], []).append(float(image["eval_s"]))
+    if not times:
+        return None
+    return statistics.mean(statistics.median(values) for values in times.values())
 
 
 def peak_rss(summary: dict[str, Any]) -> int | None:
@@ -353,7 +363,7 @@ def parity_label(rust: dict[str, Any], python: dict[str, Any]) -> str:
 
 def markdown_table(results: dict[tuple[str, str, str], dict[str, Any]]) -> str:
     rows = [
-        "| Model | Device | Rust backend | Rust total | Python total | Speed Rust/Python | Rust peak RSS | Python peak RSS | RSS Rust/Python | Parity | Status |",
+        "| Model | Device | Rust backend | Rust s/image | Python s/image | Speed Rust/Python | Rust peak RSS | Python peak RSS | RSS Rust/Python | Parity | Status |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     models = sorted(
@@ -368,8 +378,8 @@ def markdown_table(results: dict[tuple[str, str, str], dict[str, Any]]) -> str:
         for device in devices:
             rust = results.get(("rust", model, device), {"status": "missing"})
             python = results.get(("python", model, device), {"status": "missing"})
-            rust_s = total_eval(rust)
-            python_s = total_eval(python)
+            rust_s = image_eval(rust)
+            python_s = image_eval(python)
             rust_rss = peak_rss(rust)
             python_rss = peak_rss(python)
             backend = str(rust.get("backend", "n/a"))
@@ -430,10 +440,10 @@ def incomplete_rows(
                 problems.append(f"Rust {status_label(rust)}")
             if python.get("status") != "ok":
                 problems.append(f"Python {status_label(python)}")
-            if rust.get("status") == "ok" and total_eval(rust) is None:
-                problems.append("Rust missing total_eval_s")
-            if python.get("status") == "ok" and total_eval(python) is None:
-                problems.append("Python missing total_eval_s")
+            if rust.get("status") == "ok" and image_eval(rust) is None:
+                problems.append("Rust missing eval_s")
+            if python.get("status") == "ok" and image_eval(python) is None:
+                problems.append("Python missing eval_s")
             if rust.get("status") == "ok" and peak_rss(rust) is None:
                 problems.append("Rust missing rss_peak_kb")
             if python.get("status") == "ok" and peak_rss(python) is None:

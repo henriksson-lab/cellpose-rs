@@ -54,8 +54,10 @@ cargo build --release
 # CUDA GPU build (requires CUDA toolkit 12+)
 cargo build --release --features cuda
 
-# CUDA 12.8 runtime used for local Quadro RTX 5000 validation
-export CUDA_ROOT=/usr/local/cuda-12.8
+# CUDA 13.4 runtime used for local Quadro RTX 5000 validation. The cudarc crate
+# does not recognise 13.4 yet, so select its 13.0 bindings
+export CUDA_ROOT=/usr/local/cuda-13.4
+export CUDARC_CUDA_VERSION=13000
 export CUDA_COMPUTE_CAP=75
 export PATH="$CUDA_ROOT/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_ROOT/lib64:${LD_LIBRARY_PATH:-}"
@@ -276,9 +278,8 @@ cargo check --features burn-wgpu --all-targets
 cargo check --features burn-flex --all-targets
 ```
 
-On the Quadro RTX 5000 / CUDA 12.8 test machine, the real-checkpoint Burn CUDA
-prototype runs but is much slower than Candle CUDA, so Candle remains the
-recommended GPU backend for normal inference.
+Candle remains the recommended GPU backend for normal inference. See
+[Benchmarks](#benchmarks) for CPDINO timings on Burn CUDA.
 
 ## Project structure
 
@@ -307,6 +308,38 @@ orig-cellpose/       # Original Python cellpose (reference)
 ```
 
 ## Benchmarks
+
+Measured 2026-12-29 with version 0.2.0 against Python Cellpose v4.3 (`9a86c9a`,
+PyTorch 2.9.0). Times are the median evaluation time for one image, after one
+warmup pass (5 runs on GPU, 3 on CPU). A ratio above 1 means Rust is slower or
+uses more memory.
+
+| Model | Device | Rust backend | Rust time | Python time | Time ratio | Rust peak RSS | Python peak RSS | RSS ratio | Cells Rust/Python |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpsam_v2` | GPU | Candle | 0.21s | 0.19s | 1.11x | 1610 MiB | 2136 MiB | 0.75x | 44/44 |
+| `cpsam` | GPU | Candle | 0.22s | 0.19s | 1.15x | 1610 MiB | 2136 MiB | 0.75x | 44/44 |
+| `cpdino` | GPU | Burn CUDA | 0.85s | 0.34s | 2.50x | 2151 MiB | 2107 MiB | 1.02x | 44/44 |
+| `cpdino-vitb` | GPU | Burn CUDA | 0.38s | 0.16s | 2.39x | 1263 MiB | 1485 MiB | 0.85x | 40/40 |
+| `cpsam_v2` | CPU | Candle | 9.33s | 2.65s | 3.52x | 1400 MiB | 3106 MiB | 0.45x | 44/44 |
+| `cpsam` | CPU | Candle | 9.59s | 2.70s | 3.56x | 1392 MiB | 3107 MiB | 0.45x | 44/44 |
+| `cpdino` | CPU | Burn Flex | 17.25s | 2.92s | 5.90x | 3268 MiB | 3073 MiB | 1.06x | 44/44 |
+| `cpdino-vitb` | CPU | Burn Flex | 6.37s | 1.14s | 5.58x | 1246 MiB | 1471 MiB | 0.85x | 40/40 |
+
+The mask foreground was identical to Python in every row.
+
+- Image: `demodata/demo_images/img08.png` (210 x 153 pixels), `--diameter 30`,
+  batch size 8, F32. This is a small image; ratios may differ on larger ones.
+- Hardware: Quadro RTX 5000 and 2.0 GHz Xeon Gold 6138. Rust used CUDA 13.4,
+  PyTorch its bundled CUDA 12.8. RSS is host memory, not GPU memory.
+- The machine was shared with other jobs (load average about 10-20 of 40
+  threads), so treat the CPU times as approximate.
+- CPDINO on CPU was built with `--features burn-flex-x86-v4-rayon` (needs AVX-512).
+- The first Burn CUDA run is much slower than these times, because it compiles
+  and tunes GPU kernels.
+- Earlier published ratios came partly from single runs without warmup and are
+  not comparable with this table.
+
+### Running the benchmarks
 
 Use the matrix benchmark when comparing this port against upstream Python
 Cellpose. It runs the same image set through Rust and `orig-cellpose`, records
@@ -353,34 +386,10 @@ combined `matrix-summary.json` are written beside it. The matrix runner updates
 the Markdown and JSON summaries after each Rust/Python row pair, so partial
 results survive long or timed-out combinations. The Makefile target resumes
 from existing `ok` rows and reruns only missing, failed, skipped, or timed-out
-rows. To include mask artifact paths for deeper overlap parity checks, call the
+rows, so delete `benchmark-results/matrix/matrix-summary.json` first to measure
+everything again. Reported times are per image: the median over runs, averaged
+over images. To include mask artifact paths for deeper overlap parity checks, call the
 script directly:
-
-Current benchmark snapshot: see
-[`benchmark-results/matrix/README-benchmark.md`](benchmark-results/matrix/README-benchmark.md).
-The CPDINO CPU rows use Burn Flex. The original `burn-flex` baseline was much
-slower than PyTorch CPU on the same single-image benchmark, and stage timing
-localized the gap to the DINO transformer encoder. On `cpdino-vitb`, that
-baseline timing split the 12 DINO blocks into roughly 27.6s attention core,
-17.4s MLP, 5.0s qkv projection, and 1.6s output projection.
-The real CPDINO tile shape is about `[1, 2309, 768]` after the upstream DINO
-stride-8 patch embedding. For local x86-64 AVX-512 testing, `--features
-burn-flex-x86-v4-rayon` maps to Burn's `x86-v4` kernels and enables Rayon. With
-the local Burn Flex naive-attention cutoff and head-parallel naive attention
-experiment, the no-timing CPU probe improved `cpdino-vitb` from about 41.0s to
-14.4s and `cpdino` from about 114.8s to 32.0s. The tradeoff is higher Rust RSS
-from materialized per-head attention score buffers.
-
-For CUDA, use warmed runs when comparing CPDINO. Single cold Burn CUDA runs are
-dominated by first-use CubeCL kernel compilation/autotune. With one warmup pass
-and three measured passes on `img08.png`, `cpdino-vitb` is 1.73s Rust vs 0.83s
-Python and `cpdino` is 3.26s Rust vs 1.26s Python. A PyTorch operator probe at
-the actual `cpdino-vitb` token shape shows the remaining gap is mainly Burn
-CUDA attention throughput, with linears/MLP also slower; the Rust forward
-structure matches the upstream CPDINO flow. A local Burn CubeCL autotune patch
-that skips blackbox attention candidates whose stage shape cannot divide the
-query sequence reduces the `cpdino-vitb` cold probe from 50.23s to 21.39s while
-leaving warmed performance close to baseline at 1.75s.
 
 ```bash
 python3 tools/benchmark_matrix.py \
@@ -401,7 +410,7 @@ Inference time includes tiling, normalization, network forward pass, flow
 dynamics, and mask computation. RSS is the process peak resident set size from
 the benchmark process. CUDA builds must load the same CUDA runtime libraries
 they were built against; on the validation machine this required
-`LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64:$LD_LIBRARY_PATH`.
+`LD_LIBRARY_PATH=/usr/local/cuda-13.4/lib64:$LD_LIBRARY_PATH`.
 
 This repository carries local Candle fixes through the `mahogny/candle`
 dependency. If CUDA is requested directly through the Rust API and cannot

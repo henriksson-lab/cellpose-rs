@@ -1,5 +1,5 @@
 CARGO_TARGET_DIR ?= /tmp/cellpose-rs-target
-CUDA_TARGET_DIR ?= $(CURDIR)/target/cuda12
+CUDA_TARGET_DIR ?= $(CURDIR)/target/cuda13
 BENCH_IMAGE ?= demodata/demo_images/img08.png
 BENCH_DIR ?=
 BENCH_IMAGE_LIST ?=
@@ -31,7 +31,10 @@ BENCH_MAX_SPEED_RATIO ?= 2.0
 BENCH_MAX_RSS_RATIO ?= 1.25
 BENCH_MIN_FOREGROUND_IOU ?=
 BENCH_MIN_MEAN_BEST_IOU ?=
-CUDA_ROOT ?= /usr/local/cuda-12.8
+CUDA_ROOT ?= /usr/local/cuda-13.4
+# cudarc has no 13.4 bindings yet; its 13.0 bindings work with any 13.x toolkit
+CUDARC_CUDA_VERSION ?= 13000
+export CUDARC_CUDA_VERSION
 CUDA_COMPUTE_CAP ?= 75
 
 BENCH_INPUT_ARG = --image-path $(BENCH_IMAGE)
