@@ -52,8 +52,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cuda-compute-cap", default=os.environ.get("CUDA_COMPUTE_CAP", "75"))
     parser.add_argument("--rust-cpu-features", default="")
     parser.add_argument("--rust-cuda-features", default="cuda")
-    parser.add_argument("--rust-burn-cpu-features", default="burn-flex")
-    parser.add_argument("--rust-burn-cuda-features", default="burn-cuda,cuda")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--flows-only", action="store_true")
     parser.add_argument("--mask-artifacts", action="store_true")
@@ -86,12 +84,7 @@ def input_args(args: argparse.Namespace) -> list[str]:
     return ["--image-list", "demodata/demo5_images.txt"]
 
 
-def rust_config(model: str, device: str, args: argparse.Namespace) -> RustConfig:
-    is_dino = model.startswith("cpdino")
-    if is_dino and device == "cuda":
-        return RustConfig("burn", args.rust_burn_cuda_features)
-    if is_dino:
-        return RustConfig("burn", args.rust_burn_cpu_features)
+def rust_config(device: str, args: argparse.Namespace) -> RustConfig:
     if device == "cuda":
         return RustConfig("candle", args.rust_cuda_features)
     return RustConfig("candle", args.rust_cpu_features)
@@ -160,7 +153,7 @@ def run_command(
 
 def run_rust(args: argparse.Namespace, model: str, device: str, repo: Path) -> dict[str, Any]:
     if not args.allow_downloads and not model_is_available(model):
-        config = rust_config(model, device, args)
+        config = rust_config(device, args)
         return {
             "status": "skipped",
             "error": f"missing cached model {model_cache_dir() / model_cache_name(model)}",
@@ -168,7 +161,7 @@ def run_rust(args: argparse.Namespace, model: str, device: str, repo: Path) -> d
             "features": config.features,
         }
     output = result_path(args, "rust", model, device)
-    config = rust_config(model, device, args)
+    config = rust_config(device, args)
     command = [*shlex.split(args.cargo), "run", "--release"]
     if config.features:
         command += ["--features", config.features]

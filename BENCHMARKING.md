@@ -60,12 +60,8 @@ python3 tools/benchmark_matrix.py \
   --mask-artifacts
 ```
 
-The matrix selects the Rust backend by model/device:
-
-| Model family | Rust CPU | Rust GPU | Python |
-| --- | --- | --- | --- |
-| `cpsam`, `cpsam_v2` | Candle CPU | Candle CUDA | PyTorch CPU/CUDA |
-| `cpdino`, `cpdino-vitb` | Burn Flex | Burn CUDA | PyTorch CPU/CUDA |
+The matrix runs every model on Candle, on CPU or CUDA, against PyTorch on the
+same device.
 
 Inference time includes tiling, normalization, network forward pass, flow
 dynamics, and mask computation. RSS is the process peak resident set size from

@@ -11,6 +11,7 @@ use serde::Serialize;
 #[cfg(feature = "burn")]
 use crate::burn_backend::{BurnCpdinoModel, BurnCpsamModel};
 use crate::core::{self, InferenceBatchOutput, InferenceNetwork, ProgressFn, RunNetTiming};
+use crate::cpdino::CpDinoTransformer;
 use crate::dynamics;
 use crate::error::{CellposeError, Result};
 use crate::network::{ModelFamily, Transformer, TransformerConfig};
@@ -310,6 +311,7 @@ fn resolve_pretrained_model_path(pretrained_model: &Path) -> Result<PathBuf> {
 /// Concrete network implementation selected for inference.
 pub enum CellposeNetwork {
     Candle(Transformer),
+    CandleDino(CpDinoTransformer),
     #[cfg(feature = "burn")]
     Burn(BurnCpsamModel),
     #[cfg(feature = "burn")]
@@ -320,6 +322,7 @@ impl CellposeNetwork {
     fn dtype(&self) -> candle_core::DType {
         match self {
             Self::Candle(net) => net.dtype(),
+            Self::CandleDino(net) => net.dtype(),
             #[cfg(feature = "burn")]
             Self::Burn(_) | Self::BurnDino(_) => candle_core::DType::F32,
         }
@@ -328,6 +331,7 @@ impl CellposeNetwork {
     fn execution_dtype(&self) -> candle_core::DType {
         match self {
             Self::Candle(net) => net.execution_dtype(),
+            Self::CandleDino(net) => net.dtype(),
             #[cfg(feature = "burn")]
             Self::Burn(_) | Self::BurnDino(_) => candle_core::DType::F32,
         }
@@ -336,6 +340,7 @@ impl CellposeNetwork {
     pub fn actual_device_debug(&self) -> String {
         match self {
             Self::Candle(net) => format!("{:?}", net.device()),
+            Self::CandleDino(net) => format!("{:?}", net.device()),
             #[cfg(feature = "burn")]
             Self::Burn(_) | Self::BurnDino(_) => {
                 #[cfg(feature = "burn-cuda")]
@@ -343,7 +348,7 @@ impl CellposeNetwork {
                     let ordinal = match self {
                         Self::Burn(net) => net.device_ordinal,
                         Self::BurnDino(net) => net.device_ordinal,
-                        Self::Candle(_) => 0,
+                        Self::Candle(_) | Self::CandleDino(_) => 0,
                     };
                     format!("BurnCuda({ordinal})")
                 }
@@ -362,6 +367,7 @@ impl CellposeNetwork {
     pub fn device(&self) -> &candle_core::Device {
         match self {
             Self::Candle(net) => net.device(),
+            Self::CandleDino(net) => net.device(),
             #[cfg(feature = "burn")]
             Self::Burn(_) | Self::BurnDino(_) => {
                 panic!("Burn backend does not expose a Candle device")
@@ -372,6 +378,9 @@ impl CellposeNetwork {
     fn as_candle(&self) -> Result<&Transformer> {
         match self {
             Self::Candle(net) => Ok(net),
+            Self::CandleDino(_) => Err(CellposeError::Model(
+                "this evaluation mode does not support CPDINO models".to_string(),
+            )),
             #[cfg(feature = "burn")]
             Self::Burn(_) | Self::BurnDino(_) => Err(CellposeError::Model(
                 "this evaluation mode still requires the Candle backend".to_string(),
@@ -384,6 +393,7 @@ impl InferenceNetwork for CellposeNetwork {
     fn output_channels(&self) -> usize {
         match self {
             Self::Candle(net) => net.output_channels(),
+            Self::CandleDino(net) => net.output_channels(),
             #[cfg(feature = "burn")]
             Self::Burn(net) => net.output_channels(),
             #[cfg(feature = "burn")]
@@ -398,6 +408,7 @@ impl InferenceNetwork for CellposeNetwork {
     ) -> Result<InferenceBatchOutput> {
         match self {
             Self::Candle(net) => net.forward_tiles(tiles, timing),
+            Self::CandleDino(net) => net.forward_tiles(tiles, timing),
             #[cfg(feature = "burn")]
             Self::Burn(net) => net.forward_tiles(tiles, timing),
             #[cfg(feature = "burn")]
@@ -412,6 +423,7 @@ impl InferenceNetwork for CellposeNetwork {
     ) -> Result<Array4<f32>> {
         match self {
             Self::Candle(net) => net.forward_tile_predictions(tiles, timing),
+            Self::CandleDino(net) => net.forward_tile_predictions(tiles, timing),
             #[cfg(feature = "burn")]
             Self::Burn(net) => net.forward_tile_predictions(tiles, timing),
             #[cfg(feature = "burn")]
@@ -517,27 +529,31 @@ impl CellposeModel {
 
         let (net, diam_mean) = match backend {
             InferenceBackend::Candle => {
-                if model_family.is_dino() {
-                    return Err(CellposeError::Model(format!(
-                        "{} checkpoints are recognized but CPDINO execution requires the Burn backend",
-                        model_family.canonical_model_name()
-                    )));
-                }
                 let candle_device = device.try_to_candle()?;
-                let dtype = if use_bfloat16 && device.supports_bfloat16() {
-                    candle_core::DType::BF16
+                if model_family.is_dino() {
+                    let net =
+                        CpDinoTransformer::load(&model_path, model_family, config, &candle_device)
+                            .map_err(|e| {
+                                CellposeError::Model(format!("Failed to load model: {}", e))
+                            })?;
+                    let diam_mean = net.diam_mean;
+                    (CellposeNetwork::CandleDino(net), diam_mean)
                 } else {
-                    candle_core::DType::F32
-                };
-                let net = crate::network::load_model_with_dtype(
-                    &model_path,
-                    &config,
-                    &candle_device,
-                    dtype,
-                )
-                .map_err(|e| CellposeError::Model(format!("Failed to load model: {}", e)))?;
-                let diam_mean = net.diam_mean;
-                (CellposeNetwork::Candle(net), diam_mean)
+                    let dtype = if use_bfloat16 && device.supports_bfloat16() {
+                        candle_core::DType::BF16
+                    } else {
+                        candle_core::DType::F32
+                    };
+                    let net = crate::network::load_model_with_dtype(
+                        &model_path,
+                        &config,
+                        &candle_device,
+                        dtype,
+                    )
+                    .map_err(|e| CellposeError::Model(format!("Failed to load model: {}", e)))?;
+                    let diam_mean = net.diam_mean;
+                    (CellposeNetwork::Candle(net), diam_mean)
+                }
             }
             InferenceBackend::Burn => {
                 #[cfg(feature = "burn")]

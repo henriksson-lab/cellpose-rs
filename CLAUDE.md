@@ -30,6 +30,7 @@ src/
   core.rs          # device management, tiled network execution
   dynamics.rs      # flow diffusion, Euler integration, mask computation
   network.rs       # ViT-SAM architecture in candle
+  cpdino.rs        # CPDINO (DINOv3 ViT) inference in candle
   models.rs        # CellposeModel pub API (2D + 3D inference)
   utils.rs         # mask post-processing, hole filling, stitching
   metrics.rs       # evaluation metrics

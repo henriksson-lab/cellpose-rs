@@ -5,6 +5,7 @@ pub mod transforms;
 #[cfg(feature = "burn")]
 pub mod burn_backend;
 pub mod core;
+pub mod cpdino;
 pub mod dynamics;
 pub mod models;
 pub mod network;

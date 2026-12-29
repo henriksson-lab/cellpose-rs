@@ -2,6 +2,7 @@
 
 Rust translation of [Cellpose](https://github.com/MouseLand/cellpose) — a generalist deep learning model for cell and nucleus segmentation.
 
+* 2026-12-30: CPDINO now runs on Candle by default, and attention is faster on CPU and GPU. Fixed GPU training, which left most of the encoder without gradients; retrain models that were trained on GPU
 * 2026-12-29: Updated to Burn 0.23.0-pre.4 and the latest Candle, using our forks. CPDINO is faster on GPU
 * 2026-12-29: Version 0.2.0. Updated to Cellpose v4.3 (upstream commit 9a86c9a). Audit for bugs, UB and panics, with major fixes to training, TIFF reading and evaluation modes; retrain any models trained with earlier versions
 * 2026-08-23: Update to latest cellpose. Rewritten for latest Burn. Burn needs upstream patching for performance, so for now linking to my fork. Still await PRs to Candle to be accepted

@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::cpdino::CpDinoTransformer;
 use crate::error::{CellposeError, Result};
 use crate::network::{Transformer, TransformerForwardTiming};
 use crate::transforms;
@@ -68,91 +69,107 @@ pub trait InferenceNetwork {
     }
 }
 
+/// Run one batch of tiles through a Candle network and collect the results on the host.
+///
+/// `forward` returns the predictions and, if the caller wants them, the style vectors.
+fn forward_candle_tiles(
+    tiles: &Array4<f32>,
+    device: &candle_core::Device,
+    model_dtype: DType,
+    mut timing: Option<&mut RunNetTiming>,
+    forward: impl FnOnce(
+        &Tensor,
+        Option<&mut TransformerForwardTiming>,
+    ) -> candle_core::Result<(Tensor, Option<Tensor>)>,
+) -> Result<InferenceBatchOutput> {
+    let (batch_n, nchan, tile_h, tile_w) = tiles.dim();
+
+    let t0 = Instant::now();
+    let data: Vec<f32> = tiles.iter().copied().collect();
+    let batch_tensor = Tensor::from_vec(data, (batch_n, nchan, tile_h, tile_w), device)
+        .map_err(|e| CellposeError::Model(e.to_string()))?
+        .to_dtype(model_dtype)
+        .map_err(|e| CellposeError::Model(e.to_string()))?;
+    if timing.is_some() {
+        batch_tensor
+            .device()
+            .synchronize()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+    }
+    if let Some(t) = timing.as_deref_mut() {
+        t.tensor_upload_s += t0.elapsed().as_secs_f64();
+        t.tile_batches += 1;
+    }
+
+    let t0 = Instant::now();
+    let (pred, style) = forward(&batch_tensor, timing.as_deref_mut().map(|t| &mut t.network))
+        .map_err(|e| CellposeError::Inference(e.to_string()))?;
+    if timing.is_some() {
+        pred.device()
+            .synchronize()
+            .map_err(|e| CellposeError::Inference(e.to_string()))?;
+    }
+    if let Some(t) = timing.as_deref_mut() {
+        t.forward_s += t0.elapsed().as_secs_f64();
+    }
+
+    let t0 = Instant::now();
+    let pred_f32 = if model_dtype != DType::F32 {
+        pred.to_dtype(DType::F32)
+            .map_err(|e| CellposeError::Model(e.to_string()))?
+    } else {
+        pred
+    };
+    let (out_b, out_nout, out_h, out_w) = pred_f32
+        .dims4()
+        .map_err(|e| CellposeError::Model(e.to_string()))?;
+    let pred_data: Vec<f32> = pred_f32
+        .flatten_all()
+        .map_err(|e| CellposeError::Model(e.to_string()))?
+        .to_vec1()
+        .map_err(|e| CellposeError::Model(e.to_string()))?;
+    let predictions = Array4::from_shape_vec((out_b, out_nout, out_h, out_w), pred_data)
+        .map_err(|e| CellposeError::Shape(e.to_string()))?;
+    if let Some(t) = timing.as_deref_mut() {
+        t.pred_download_s += t0.elapsed().as_secs_f64();
+    }
+
+    let styles = if let Some(style) = style {
+        let t0 = Instant::now();
+        let (style_b, style_dim) = style
+            .dims2()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let style_data: Vec<f32> = style
+            .flatten_all()
+            .map_err(|e| CellposeError::Model(e.to_string()))?
+            .to_vec1()
+            .map_err(|e| CellposeError::Model(e.to_string()))?;
+        let styles = Array2::from_shape_vec((style_b, style_dim), style_data)
+            .map_err(|e| CellposeError::Shape(e.to_string()))?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.style_download_s += t0.elapsed().as_secs_f64();
+        }
+        styles
+    } else {
+        Array2::zeros((batch_n, 0))
+    };
+
+    Ok(InferenceBatchOutput {
+        predictions,
+        styles,
+    })
+}
+
 impl Transformer {
     fn forward_tiles_select(
         &self,
         tiles: &Array4<f32>,
         collect_styles: bool,
-        mut timing: Option<&mut RunNetTiming>,
+        timing: Option<&mut RunNetTiming>,
     ) -> Result<InferenceBatchOutput> {
-        let (batch_n, nchan, tile_h, tile_w) = tiles.dim();
-        let model_dtype = self.w2_dtype();
-        let device = self.device();
-
-        let t0 = Instant::now();
-        let data: Vec<f32> = tiles.iter().copied().collect();
-        let batch_tensor = Tensor::from_vec(data, (batch_n, nchan, tile_h, tile_w), device)
-            .map_err(|e| CellposeError::Model(e.to_string()))?
-            .to_dtype(model_dtype)
-            .map_err(|e| CellposeError::Model(e.to_string()))?;
-        if timing.is_some() {
-            batch_tensor
-                .device()
-                .synchronize()
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
-        }
-        if let Some(t) = timing.as_deref_mut() {
-            t.tensor_upload_s += t0.elapsed().as_secs_f64();
-            t.tile_batches += 1;
-        }
-
-        let t0 = Instant::now();
-        let (pred, style) = self
-            .forward_with_timing(&batch_tensor, timing.as_deref_mut().map(|t| &mut t.network))
-            .map_err(|e| CellposeError::Inference(e.to_string()))?;
-        if timing.is_some() {
-            pred.device()
-                .synchronize()
-                .map_err(|e| CellposeError::Inference(e.to_string()))?;
-        }
-        if let Some(t) = timing.as_deref_mut() {
-            t.forward_s += t0.elapsed().as_secs_f64();
-        }
-
-        let t0 = Instant::now();
-        let pred_f32 = if model_dtype != DType::F32 {
-            pred.to_dtype(DType::F32)
-                .map_err(|e| CellposeError::Model(e.to_string()))?
-        } else {
-            pred
-        };
-        let (out_b, out_nout, out_h, out_w) = pred_f32
-            .dims4()
-            .map_err(|e| CellposeError::Model(e.to_string()))?;
-        let pred_data: Vec<f32> = pred_f32
-            .flatten_all()
-            .map_err(|e| CellposeError::Model(e.to_string()))?
-            .to_vec1()
-            .map_err(|e| CellposeError::Model(e.to_string()))?;
-        let predictions = Array4::from_shape_vec((out_b, out_nout, out_h, out_w), pred_data)
-            .map_err(|e| CellposeError::Shape(e.to_string()))?;
-        if let Some(t) = timing.as_deref_mut() {
-            t.pred_download_s += t0.elapsed().as_secs_f64();
-        }
-
-        let styles = if collect_styles {
-            let t0 = Instant::now();
-            let (style_b, style_dim) = style
-                .dims2()
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
-            let style_data: Vec<f32> = style
-                .flatten_all()
-                .map_err(|e| CellposeError::Model(e.to_string()))?
-                .to_vec1()
-                .map_err(|e| CellposeError::Model(e.to_string()))?;
-            let styles = Array2::from_shape_vec((style_b, style_dim), style_data)
-                .map_err(|e| CellposeError::Shape(e.to_string()))?;
-            if let Some(t) = timing.as_deref_mut() {
-                t.style_download_s += t0.elapsed().as_secs_f64();
-            }
-            styles
-        } else {
-            Array2::zeros((batch_n, 0))
-        };
-
-        Ok(InferenceBatchOutput {
-            predictions,
-            styles,
+        forward_candle_tiles(tiles, self.device(), self.w2_dtype(), timing, |x, t| {
+            let (pred, style) = self.forward_with_timing(x, t)?;
+            Ok((pred, collect_styles.then_some(style)))
         })
     }
 }
@@ -176,6 +193,35 @@ impl InferenceNetwork for Transformer {
         timing: Option<&mut RunNetTiming>,
     ) -> Result<Array4<f32>> {
         Ok(self.forward_tiles_select(tiles, false, timing)?.predictions)
+    }
+}
+
+impl InferenceNetwork for CpDinoTransformer {
+    fn output_channels(&self) -> usize {
+        self.config.nout
+    }
+
+    /// CPDINO has no style vectors; like CPSAM it reports zeros.
+    fn forward_tiles(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<InferenceBatchOutput> {
+        Ok(InferenceBatchOutput {
+            predictions: self.forward_tile_predictions(tiles, timing)?,
+            styles: Array2::zeros((tiles.dim().0, 256)),
+        })
+    }
+
+    fn forward_tile_predictions(
+        &self,
+        tiles: &Array4<f32>,
+        timing: Option<&mut RunNetTiming>,
+    ) -> Result<Array4<f32>> {
+        let output = forward_candle_tiles(tiles, self.device(), self.dtype(), timing, |x, t| {
+            Ok((self.forward_with_timing(x, t)?, None))
+        })?;
+        Ok(output.predictions)
     }
 }
 
@@ -213,12 +259,14 @@ impl Device {
     pub fn try_to_candle(&self) -> Result<candle_core::Device> {
         match self {
             Device::Cpu => Ok(candle_core::Device::Cpu),
-            Device::Cuda(ordinal) => candle_core::Device::new_cuda(*ordinal).map_err(|e| {
-                CellposeError::Compute(format!(
-                    "failed to initialize CUDA device {}: {}",
-                    ordinal, e
-                ))
-            }),
+            Device::Cuda(ordinal) => candle_core::Device::new_cuda(*ordinal)
+                .and_then(keep_freed_cuda_memory)
+                .map_err(|e| {
+                    CellposeError::Compute(format!(
+                        "failed to initialize CUDA device {}: {}",
+                        ordinal, e
+                    ))
+                }),
             Device::Metal => candle_core::Device::new_metal(0)
                 .map_err(|e| CellposeError::Compute(format!("failed to initialize Metal: {}", e))),
         }
@@ -276,6 +324,23 @@ impl Device {
             Device::Metal => true,
         }
     }
+}
+
+/// Let the process reuse freed GPU memory, as PyTorch does.
+///
+/// By default CUDA returns it to the driver at every synchronization, and allocating the large
+/// attention tensors again takes about as long as computing them.
+#[cfg(feature = "cuda")]
+fn keep_freed_cuda_memory(device: candle_core::Device) -> candle_core::Result<candle_core::Device> {
+    device
+        .as_cuda_device()?
+        .set_memory_pool_release_threshold(u64::MAX)?;
+    Ok(device)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn keep_freed_cuda_memory(device: candle_core::Device) -> candle_core::Result<candle_core::Device> {
+    Ok(device)
 }
 
 fn parse_compute_capability(value: &str) -> Option<usize> {

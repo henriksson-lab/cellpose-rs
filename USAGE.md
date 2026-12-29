@@ -169,7 +169,7 @@ cellpose --dir /path/to/images --flow_threshold 0.4 --cellprob_threshold 0.0 --m
 cellpose --dir /path/to/images --use_gpu --backend auto --save_png
 ```
 
-`--backend auto` and `--backend candle` currently select the Candle backend.
+`--backend auto` and `--backend candle` select the Candle backend, for all models.
 `--backend burn` selects the feature-gated Burn prototype when the crate is
 built with an executable Burn backend feature. The same selector is available
 from Rust as `cellpose::InferenceBackend`.
@@ -194,5 +194,5 @@ cargo check --features burn-wgpu --all-targets
 cargo check --features burn-flex --all-targets
 ```
 
-Candle remains the recommended GPU backend for normal inference. See
-[Benchmarks](README.md#benchmarks) for CPDINO timings on Burn CUDA.
+Candle is the recommended backend on both CPU and GPU. See
+[Benchmarks](README.md#benchmarks) for timings.
