@@ -1,6 +1,6 @@
 # Candle Fix Extraction Notes
 
-This file summarizes the Candle/cudarc fixes this repo has depended on so another agent can extract them into upstreamable PRs. The active dependency is now `https://github.com/mahogny/candle.git`, branch `stardist-integration`; the vendored 0.8.4 crates are historical patch references.
+This file summarizes the Candle/cudarc fixes this repo has depended on so another agent can extract them into upstreamable PRs. The active dependency is now `https://github.com/mahogny/candle.git`, branch `main`; the vendored 0.8.4 crates are historical patch references.
 
 ## Context
 
@@ -194,7 +194,7 @@ The extracting agent can decide the final split, but a reasonable starting point
 - `candle-nn`
 - `candle-transformers`
 
-from `https://github.com/mahogny/candle.git`, branch `stardist-integration`, currently resolved in `Cargo.lock` to commit `0a4fd6291c835ce7ebbc4b5c9bab011c4f941a7b`.
+from `https://github.com/mahogny/candle.git`, branch `main`.
 
 The local `cellpose-rs` changes needed for Candle 0.11 are API compatibility changes, not new model behavior:
 

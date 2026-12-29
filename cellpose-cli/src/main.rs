@@ -609,6 +609,7 @@ fn validate_cli_mode(cli: &Cli) -> Result<(), &'static str> {
 }
 
 fn main() {
+    cellpose::core::configure_cpu_runtime();
     let cli = Cli::parse();
 
     if cli.verbose {

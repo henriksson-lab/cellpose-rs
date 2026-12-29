@@ -293,6 +293,34 @@ fn parse_compute_capability(value: &str) -> Option<usize> {
     trimmed.parse::<usize>().ok()
 }
 
+/// Tune this process for CPU inference. Call it once, first thing in `main`.
+///
+/// Inference allocates and frees large tensors all the time. glibc returns such blocks to the
+/// kernel at once, so every operation pays for fresh zeroed pages; this keeps them for reuse
+/// instead, which means that freed memory stays with the process. It also limits Rayon's global
+/// pool to one thread per physical core, as the kernels gain nothing from hyper-threading.
+///
+/// These settings affect the whole process, so the library never applies them by itself.
+/// `RAYON_NUM_THREADS` and `MALLOC_MMAP_MAX_` take precedence if set.
+pub fn configure_cpu_runtime() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_MMAP_MAX_").is_none() {
+        // SAFETY: mallopt only changes allocator parameters and is thread-safe.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_MAX, 0);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, libc::c_int::MAX);
+            libc::mallopt(libc::M_TOP_PAD, 256 << 20);
+        }
+    }
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let threads = num_cpus::get_physical().min(num_cpus::get()).max(1);
+        // Fails only if the pool is already running, in which case it is left alone.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global();
+    }
+}
+
 /// Rust snake_case equivalent of Python `use_gpu`.
 pub fn use_gpu(gpu_number: usize, use_torch: bool) -> Result<bool> {
     if !use_torch {

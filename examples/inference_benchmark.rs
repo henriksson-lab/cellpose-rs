@@ -79,6 +79,7 @@ struct ImageSummary {
 }
 
 fn main() {
+    cellpose::core::configure_cpu_runtime();
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         print_usage();

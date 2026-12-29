@@ -42,9 +42,9 @@ natord = "1.0"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 
 # Neural network (candle)
-candle-core = { git = "https://github.com/mahogny/candle.git", branch = "pr/stardist-candle-integration" }
-candle-nn = { git = "https://github.com/mahogny/candle.git", branch = "pr/stardist-candle-integration" }
-candle-transformers = { git = "https://github.com/mahogny/candle.git", branch = "pr/stardist-candle-integration" }
+candle-core = { git = "https://github.com/mahogny/candle.git", branch = "main" }
+candle-nn = { git = "https://github.com/mahogny/candle.git", branch = "main" }
+candle-transformers = { git = "https://github.com/mahogny/candle.git", branch = "main" }
 
 # Optional neural network backend prototype (Burn)
 burn = { git = "https://github.com/mahogny/burn.git", branch = "main", version = "=0.22.0-pre.2", default-features = false, features = ["std", "extension"], optional = true }
@@ -58,9 +58,13 @@ rand = "0.9"
 
 # Parallelism
 rayon = "1.10"
+num_cpus = "1"
 
 # Download with progress
 hf-hub = "1"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
 
 [features]
 default = []
