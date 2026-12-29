@@ -282,32 +282,6 @@ cargo check --features burn-flex --all-targets
 Candle remains the recommended GPU backend for normal inference. See
 [Benchmarks](#benchmarks) for CPDINO timings on Burn CUDA.
 
-## Project structure
-
-```
-Cargo.toml           # Workspace root + library crate (cellpose)
-src/
-  lib.rs             # Public API re-exports
-  error.rs           # Error types
-  transforms.rs      # Image normalization, tiling, conversion
-  io.rs              # Image I/O (TIFF, PNG), Cellpose result files, ROI output
-  core.rs            # Device management, tiled network execution
-  dynamics.rs        # Flow diffusion, Euler integration, mask computation
-  network.rs         # ViT-SAM neural network (candle)
-  models.rs          # CellposeModel API
-  utils.rs           # Mask post-processing, hole filling, stitching
-  metrics.rs         # Evaluation metrics
-  train.rs           # Training pipeline
-  plot.rs            # Summary figures, outlines, mask overlays
-cellpose-cli/        # CLI binary
-  Cargo.toml
-  src/main.rs
-tests/
-  integration_demo_images.rs   # I/O + transforms on real images
-  integration_inference.rs     # End-to-end inference tests
-orig-cellpose/       # Original Python cellpose (reference)
-```
-
 ## Benchmarks
 
 Measured 2026-12-29 at commit `018c3cd` (Burn 0.23.0-pre.4) against Python
