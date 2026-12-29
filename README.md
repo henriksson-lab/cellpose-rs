@@ -96,44 +96,41 @@ Rust library.
 
 ## Benchmarks
 
-Measured 2026-12-29 at commit `018c3cd` (Burn 0.23.0-pre.4) against Python
+Measured 2026-12-30 at commit `5ee00ea` (Candle backend) against Python
 Cellpose v4.3 (`9a86c9a`, PyTorch 2.9.0). Rust and Python took turns over three
-rounds on a heavily loaded shared machine (load average 105-120 on 40 threads),
-so absolute times are inflated. Times are the median evaluation time for one
-image after a warmup pass. A ratio above 1 means Rust is slower or uses more
-memory; the range is the lowest and highest ratio of the three rounds.
+rounds on a shared machine (load average 45-65 on 40 threads), so absolute times
+are inflated. Times are the median evaluation time for one image after a warmup
+pass. A ratio above 1 means Rust is slower; it is the median of the three rounds,
+with the lowest and highest in brackets.
 
 GPU, 15 runs each:
 
-| Model | Rust backend | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cpsam_v2` | Candle | 0.25s | 0.25s | 0.99x (0.87-1.04) | 1669 MiB | 2142 MiB | 44/44 |
-| `cpsam` | Candle | 0.25s | 0.26s | 0.97x (0.77-0.98) | 1673 MiB | 2143 MiB | 44/44 |
-| `cpdino` | Burn CUDA | 0.65s | 0.40s | 1.61x (1.44-1.71) | 2122 MiB | 2112 MiB | 44/44 |
-| `cpdino-vitb` | Burn CUDA | 0.33s | 0.20s | 1.65x (1.32-1.75) | 1302 MiB | 1493 MiB | 40/40 |
+| Model | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpsam_v2` | 0.26s | 0.27s | 1.01x (0.88-1.08) | 1622 MiB | 2125 MiB | 44/44 |
+| `cpsam` | 0.24s | 0.24s | 1.19x (1.05-1.26) | 1620 MiB | 2126 MiB | 44/44 |
+| `cpdino` | 0.49s | 0.41s | 1.20x (1.15-1.21) | 1670 MiB | 2095 MiB | 44/44 |
+| `cpdino-vitb` | 0.21s | 0.18s | 1.16x (1.14-1.29) | 804 MiB | 1471 MiB | 40/40 |
 
-CPU, both limited to 8 threads, 3 runs each. These are **rough**: the rounds
-disagree too much to rank Rust and Python reliably.
+CPU, both limited to 8 threads, 3 runs each, so these are rougher:
 
-| Model | Rust backend | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cpsam_v2` | Candle | 6.48s | 4.82s | 1.35x (0.78-2.01) | 1397 MiB | 3098 MiB | 44/44 |
-| `cpsam` | Candle | 6.73s | 7.22s | 0.93x (0.47-1.12) | 1395 MiB | 3095 MiB | 44/44 |
-| `cpdino` | Burn Flex | 11.19s | 7.49s | 1.49x (1.17-1.49) | 2638 MiB | 3061 MiB | 44/44 |
-| `cpdino-vitb` | Burn Flex | 4.84s | 2.82s | 1.71x (0.81-2.45) | 963 MiB | 1477 MiB | 40/40 |
+| Model | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpsam_v2` | 3.01s | 4.64s | 0.66x (0.63-0.74) | 1285 MiB | 3096 MiB | 44/44 |
+| `cpsam` | 2.93s | 3.76s | 0.77x (0.74-0.86) | 1283 MiB | 3096 MiB | 44/44 |
+| `cpdino` | 6.33s | 6.52s | 0.97x (0.94-1.01) | 2391 MiB | 3060 MiB | 44/44 |
+| `cpdino-vitb` | 2.16s | 1.99s | 1.04x (1.00-1.18) | 703 MiB | 1481 MiB | 40/40 |
 
-The mask foreground was identical to Python in every round.
+The cells matched Python's for every model. The outlines were identical too,
+except for one pixel with `cpsam` on CPU.
 
-- On a lightly loaded machine using all cores, Python is likely further ahead on
-  CPU: an earlier build, before the CPU tuning and the Burn update, was 3.5-5.9x
-  slower there. That setup has not been measured again.
+- Using all cores on a lightly loaded machine has not been measured with this
+  version. Python was 3.5-5.9x faster there than a much earlier build.
 - Image: `demodata/demo_images/img08.png` (210 x 153 pixels), `--diameter 30`,
   batch size 8, F32. This is a small image; ratios may differ on larger ones.
 - Hardware: Quadro RTX 5000 and 2.0 GHz Xeon Gold 6138. Rust used CUDA 13.4,
   PyTorch its bundled CUDA 12.8. RSS is host memory, not GPU memory.
-- CPDINO on CPU was built with `--features burn-flex-x86-v4-rayon` (needs AVX-512).
-- The first Burn CUDA run compiles and tunes GPU kernels. It is much slower and
-  can use more memory (4.0 GiB for `cpdino`); that peak is left out of the table.
+- The CPU has AVX-512, which Rust detects and uses. Without it Rust is slower.
 
 See [BENCHMARKING.md](BENCHMARKING.md) for how to run the benchmarks.
 
