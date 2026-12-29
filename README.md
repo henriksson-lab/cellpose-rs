@@ -351,14 +351,6 @@ The mask foreground was identical to Python in every round.
 
 See [BENCHMARKING.md](BENCHMARKING.md) for how to run the benchmarks.
 
-## Roadmap
-
-- [x] Phase 1: Image I/O, transforms, normalization, tiling
-- [x] Phase 2: Neural network inference (ViT-SAM in candle), flow dynamics, mask computation
-- [x] Phase 3: Full CLI (PNG/TIFF/flows/outlines/TXT output, progress bar, GPU support)
-- [x] Phase 4: Training pipeline
-- [ ] Continue file-by-file translation audits in `TOAUDIT.md`
-
 ## Citation
 
 If you use this software, please cite the original Cellpose papers:
