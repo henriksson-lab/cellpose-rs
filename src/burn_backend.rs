@@ -731,11 +731,8 @@ impl BurnCpDinoBlockTensors {
             v,
             None,
             None,
-            burn::backend::ops::AttentionModuleOptions {
-                scale: None,
-                softcap: None,
-                is_causal: false,
-            },
+            None,
+            burn::backend::ops::AttentionModuleOptions::default(),
         );
         if let Some(device) = device {
             sync_burn_for_timing(device, timing.is_some())?;
@@ -3015,7 +3012,7 @@ mod tests {
             super::load_burn_cpdino_patch_embed_tensors(&weights, &device, patch_size).unwrap();
 
         assert_eq!(
-            patch.proj_weight.into_data().shape.as_slice(),
+            patch.proj_weight.into_data().shape().as_slice(),
             &[
                 ModelFamily::CpdinoVitb.embed_dim(),
                 3,
@@ -3024,16 +3021,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            patch.proj_bias.into_data().shape.as_slice(),
+            patch.proj_bias.into_data().shape().as_slice(),
             &[ModelFamily::CpdinoVitb.embed_dim()]
         );
         let (norm_weight, norm_bias) = patch.norm.unwrap();
         assert_eq!(
-            norm_weight.into_data().shape.as_slice(),
+            norm_weight.into_data().shape().as_slice(),
             &[ModelFamily::CpdinoVitb.embed_dim()]
         );
         assert_eq!(
-            norm_bias.into_data().shape.as_slice(),
+            norm_bias.into_data().shape().as_slice(),
             &[ModelFamily::CpdinoVitb.embed_dim()]
         );
     }
@@ -3066,7 +3063,7 @@ mod tests {
 
         let output = patch.forward_tokens(input);
 
-        assert_eq!(output.into_data().shape.as_slice(), &[1, 9, embed_dim]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, 9, embed_dim]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3083,7 +3080,7 @@ mod tests {
         let (output, grid) = patch.forward_tokens_and_grid(input);
 
         assert_eq!(grid, (1, 2));
-        assert_eq!(output.into_data().shape.as_slice(), &[1, 2, embed_dim]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, 2, embed_dim]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3100,7 +3097,7 @@ mod tests {
         let (output, grid) = patch.forward_tokens_and_grid(input);
 
         assert_eq!(grid, (3, 3));
-        assert_eq!(output.into_data().shape.as_slice(), &[1, 9, embed_dim]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, 9, embed_dim]);
     }
 
     #[test]
@@ -3121,18 +3118,21 @@ mod tests {
 
         let head = super::load_burn_cpdino_head_tensors(&weights, &device).unwrap();
 
-        assert_eq!(head.norm_weight.into_data().shape.as_slice(), &[embed_dim]);
-        assert_eq!(head.norm_bias.into_data().shape.as_slice(), &[embed_dim]);
         assert_eq!(
-            head.out_weight.into_data().shape.as_slice(),
+            head.norm_weight.into_data().shape().as_slice(),
+            &[embed_dim]
+        );
+        assert_eq!(head.norm_bias.into_data().shape().as_slice(), &[embed_dim]);
+        assert_eq!(
+            head.out_weight.into_data().shape().as_slice(),
             &[embed_dim, nout * patch_size * patch_size]
         );
         assert_eq!(
-            head.out_bias.into_data().shape.as_slice(),
+            head.out_bias.into_data().shape().as_slice(),
             &[nout * patch_size * patch_size]
         );
         assert_eq!(
-            head.w2.into_data().shape.as_slice(),
+            head.w2.into_data().shape().as_slice(),
             &[nout * patch_size * patch_size, nout, patch_size, patch_size]
         );
     }
@@ -3148,18 +3148,18 @@ mod tests {
 
         let tokens = super::load_burn_cpdino_token_tensors(&weights, &device).unwrap();
         assert_eq!(
-            tokens.cls_token.clone().into_data().shape.as_slice(),
+            tokens.cls_token.clone().into_data().shape().as_slice(),
             &[1, 1, embed_dim]
         );
         assert_eq!(
-            tokens.storage_tokens.clone().into_data().shape.as_slice(),
+            tokens.storage_tokens.clone().into_data().shape().as_slice(),
             &[1, 4, embed_dim]
         );
 
         let patch_tokens = burn::tensor::Tensor::<3>::zeros([2, 6, embed_dim], &device);
         let prefixed = tokens.prepend_to_patch_tokens(patch_tokens);
 
-        assert_eq!(prefixed.into_data().shape.as_slice(), &[2, 11, embed_dim]);
+        assert_eq!(prefixed.into_data().shape().as_slice(), &[2, 11, embed_dim]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3175,7 +3175,7 @@ mod tests {
 
         let output = head.forward_patch_tokens(patch_tokens, (2, 3), patch_size, nout);
 
-        assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 4, 6]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, nout, 4, 6]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3193,7 +3193,7 @@ mod tests {
 
         let output = head.forward_prefixed_tokens(prefixed, (2, 3), patch_size, nout);
 
-        assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 4, 6]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, nout, 4, 6]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3208,15 +3208,20 @@ mod tests {
         let tensors = super::load_burn_cpdino_tensors(&weights, &device, patch_size).unwrap();
 
         assert_eq!(
-            tensors.patch_embed.proj_weight.into_data().shape.as_slice(),
+            tensors
+                .patch_embed
+                .proj_weight
+                .into_data()
+                .shape()
+                .as_slice(),
             &[embed_dim, 3, patch_size, patch_size]
         );
         assert_eq!(
-            tensors.tokens.cls_token.into_data().shape.as_slice(),
+            tensors.tokens.cls_token.into_data().shape().as_slice(),
             &[1, 1, embed_dim]
         );
         assert_eq!(
-            tensors.head.out_weight.into_data().shape.as_slice(),
+            tensors.head.out_weight.into_data().shape().as_slice(),
             &[embed_dim, nout * patch_size * patch_size]
         );
     }
@@ -3234,7 +3239,7 @@ mod tests {
 
         let output = tensors.forward_without_blocks(input, nout);
 
-        assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 12, 12]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, nout, 12, 12]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3248,26 +3253,26 @@ mod tests {
         let block = super::load_burn_cpdino_block_tensors(&weights, 0, 3, &device).unwrap();
 
         assert_eq!(
-            block.norm1_weight.into_data().shape.as_slice(),
+            block.norm1_weight.into_data().shape().as_slice(),
             &[embed_dim]
         );
         assert_eq!(
-            block.qkv_weight.into_data().shape.as_slice(),
+            block.qkv_weight.into_data().shape().as_slice(),
             &[embed_dim, embed_dim * 3]
         );
         assert_eq!(
-            block.proj_weight.into_data().shape.as_slice(),
+            block.proj_weight.into_data().shape().as_slice(),
             &[embed_dim, embed_dim]
         );
         assert_eq!(
-            block.fc1_weight.into_data().shape.as_slice(),
+            block.fc1_weight.into_data().shape().as_slice(),
             &[embed_dim, embed_dim * 4]
         );
         assert_eq!(
-            block.fc2_weight.into_data().shape.as_slice(),
+            block.fc2_weight.into_data().shape().as_slice(),
             &[embed_dim * 4, embed_dim]
         );
-        assert_eq!(block.ls2_gamma.into_data().shape.as_slice(), &[embed_dim]);
+        assert_eq!(block.ls2_gamma.into_data().shape().as_slice(), &[embed_dim]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3305,7 +3310,7 @@ mod tests {
 
         let output = block.forward_no_rope(input);
 
-        assert_eq!(output.into_data().shape.as_slice(), &[2, 9, embed_dim]);
+        assert_eq!(output.into_data().shape().as_slice(), &[2, 9, embed_dim]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3369,7 +3374,7 @@ mod tests {
             tensors.blocks.len(),
             ModelFamily::CpdinoVitb.dino_depth().unwrap()
         );
-        assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 12, 12]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, nout, 12, 12]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3394,7 +3399,7 @@ mod tests {
             tensors.blocks.len(),
             ModelFamily::CpdinoVitb.dino_depth().unwrap()
         );
-        assert_eq!(output.into_data().shape.as_slice(), &[1, nout, 12, 12]);
+        assert_eq!(output.into_data().shape().as_slice(), &[1, nout, 12, 12]);
     }
 
     #[test]
@@ -3407,11 +3412,11 @@ mod tests {
         );
         let tiles = Array4::<f32>::zeros((1, 3, 256, 256));
         let err = model.forward_tiles(&tiles, None).unwrap_err();
-        #[cfg(feature = "burn-flex")]
+        #[cfg(any(feature = "burn-flex", feature = "burn-cuda"))]
         assert!(err
             .to_string()
             .contains("missing staged Burn tensor encoder.patch_embed.proj.weight"));
-        #[cfg(not(feature = "burn-flex"))]
+        #[cfg(not(any(feature = "burn-flex", feature = "burn-cuda")))]
         assert!(err.to_string().contains(super::STATUS));
     }
 
@@ -3460,7 +3465,7 @@ mod tests {
         let burn_tensor = super::checkpoint_tensor_to_burn::<2>(&tensor, &device).unwrap();
         let data = burn_tensor.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[2, 3]);
+        assert_eq!(data.shape().as_slice(), &[2, 3]);
         assert_eq!(data.try_into_vec::<f32>().unwrap(), tensor.data);
     }
 
@@ -3493,7 +3498,7 @@ mod tests {
         let burn_tensor = super::checkpoint_linear_weight_to_burn(&tensor, &device).unwrap();
         let data = burn_tensor.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[2, 3]);
+        assert_eq!(data.shape().as_slice(), &[2, 3]);
         assert_eq!(
             data.try_into_vec::<f32>().unwrap(),
             vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
@@ -3508,12 +3513,12 @@ mod tests {
 
         let mlp = super::load_burn_block_mlp_tensors(&weights, 0, &device).unwrap();
 
-        assert_eq!(mlp.norm_weight.into_data().shape.as_slice(), &[2]);
-        assert_eq!(mlp.norm_bias.into_data().shape.as_slice(), &[2]);
-        assert_eq!(mlp.lin1_weight.into_data().shape.as_slice(), &[2, 4]);
-        assert_eq!(mlp.lin1_bias.into_data().shape.as_slice(), &[4]);
-        assert_eq!(mlp.lin2_weight.into_data().shape.as_slice(), &[4, 2]);
-        assert_eq!(mlp.lin2_bias.into_data().shape.as_slice(), &[2]);
+        assert_eq!(mlp.norm_weight.into_data().shape().as_slice(), &[2]);
+        assert_eq!(mlp.norm_bias.into_data().shape().as_slice(), &[2]);
+        assert_eq!(mlp.lin1_weight.into_data().shape().as_slice(), &[2, 4]);
+        assert_eq!(mlp.lin1_bias.into_data().shape().as_slice(), &[4]);
+        assert_eq!(mlp.lin2_weight.into_data().shape().as_slice(), &[4, 2]);
+        assert_eq!(mlp.lin2_bias.into_data().shape().as_slice(), &[2]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3524,14 +3529,14 @@ mod tests {
 
         let attn = super::load_burn_block_attention_tensors(&weights, 0, 2, &device).unwrap();
 
-        assert_eq!(attn.norm_weight.into_data().shape.as_slice(), &[4]);
-        assert_eq!(attn.norm_bias.into_data().shape.as_slice(), &[4]);
-        assert_eq!(attn.qkv_weight.into_data().shape.as_slice(), &[4, 12]);
-        assert_eq!(attn.qkv_bias.into_data().shape.as_slice(), &[12]);
-        assert_eq!(attn.proj_weight.into_data().shape.as_slice(), &[4, 4]);
-        assert_eq!(attn.proj_bias.into_data().shape.as_slice(), &[4]);
-        assert_eq!(attn.rel_pos_h.into_data().shape.as_slice(), &[3, 2]);
-        assert_eq!(attn.rel_pos_w.into_data().shape.as_slice(), &[3, 2]);
+        assert_eq!(attn.norm_weight.into_data().shape().as_slice(), &[4]);
+        assert_eq!(attn.norm_bias.into_data().shape().as_slice(), &[4]);
+        assert_eq!(attn.qkv_weight.into_data().shape().as_slice(), &[4, 12]);
+        assert_eq!(attn.qkv_bias.into_data().shape().as_slice(), &[12]);
+        assert_eq!(attn.proj_weight.into_data().shape().as_slice(), &[4, 4]);
+        assert_eq!(attn.proj_bias.into_data().shape().as_slice(), &[4]);
+        assert_eq!(attn.rel_pos_h.into_data().shape().as_slice(), &[3, 2]);
+        assert_eq!(attn.rel_pos_w.into_data().shape().as_slice(), &[3, 2]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3544,15 +3549,15 @@ mod tests {
         let head = super::load_burn_head_tensors(&weights, &device).unwrap();
 
         assert_eq!(
-            head.out_weight.into_data().shape.as_slice(),
+            head.out_weight.into_data().shape().as_slice(),
             &[config.nout * config.ps * config.ps, 256, 1, 1]
         );
         assert_eq!(
-            head.out_bias.into_data().shape.as_slice(),
+            head.out_bias.into_data().shape().as_slice(),
             &[config.nout * config.ps * config.ps]
         );
         assert_eq!(
-            head.w2.into_data().shape.as_slice(),
+            head.w2.into_data().shape().as_slice(),
             &[
                 config.nout * config.ps * config.ps,
                 config.nout,
@@ -3572,15 +3577,15 @@ mod tests {
         let patch = super::load_burn_patch_embed_tensors(&weights, &device).unwrap();
 
         assert_eq!(
-            patch.proj_weight.into_data().shape.as_slice(),
+            patch.proj_weight.into_data().shape().as_slice(),
             &[config.backbone.embed_dim(), 3, config.ps, config.ps]
         );
         assert_eq!(
-            patch.proj_bias.into_data().shape.as_slice(),
+            patch.proj_bias.into_data().shape().as_slice(),
             &[config.backbone.embed_dim()]
         );
         assert_eq!(
-            patch.pos_embed.into_data().shape.as_slice(),
+            patch.pos_embed.into_data().shape().as_slice(),
             &[
                 1,
                 config.bsize / config.ps,
@@ -3600,17 +3605,17 @@ mod tests {
         let neck = super::load_burn_neck_tensors(&weights, &device).unwrap();
 
         assert_eq!(
-            neck.conv1_weight.into_data().shape.as_slice(),
+            neck.conv1_weight.into_data().shape().as_slice(),
             &[256, config.backbone.embed_dim(), 1, 1]
         );
-        assert_eq!(neck.ln1_weight.into_data().shape.as_slice(), &[256]);
-        assert_eq!(neck.ln1_bias.into_data().shape.as_slice(), &[256]);
+        assert_eq!(neck.ln1_weight.into_data().shape().as_slice(), &[256]);
+        assert_eq!(neck.ln1_bias.into_data().shape().as_slice(), &[256]);
         assert_eq!(
-            neck.conv2_weight.into_data().shape.as_slice(),
+            neck.conv2_weight.into_data().shape().as_slice(),
             &[256, 256, 3, 3]
         );
-        assert_eq!(neck.ln2_weight.into_data().shape.as_slice(), &[256]);
-        assert_eq!(neck.ln2_bias.into_data().shape.as_slice(), &[256]);
+        assert_eq!(neck.ln2_weight.into_data().shape().as_slice(), &[256]);
+        assert_eq!(neck.ln2_bias.into_data().shape().as_slice(), &[256]);
     }
 
     #[cfg(feature = "burn-flex")]
@@ -3625,7 +3630,7 @@ mod tests {
         let output = head.forward(encoded, config.ps);
 
         assert_eq!(
-            output.into_data().shape.as_slice(),
+            output.into_data().shape().as_slice(),
             &[2, config.nout, 32, 40]
         );
     }
@@ -3647,7 +3652,7 @@ mod tests {
         let data = output.into_data();
 
         assert_eq!(
-            data.shape.as_slice(),
+            data.shape().as_slice(),
             &[
                 2,
                 config.bsize / config.ps,
@@ -3680,7 +3685,7 @@ mod tests {
         let output = neck.forward(pre_neck);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[2, 256, grid, grid]);
+        assert_eq!(data.shape().as_slice(), &[2, 256, grid, grid]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -3703,7 +3708,12 @@ mod tests {
 
         assert_eq!(encoder.blocks.len(), config.backbone.depth());
         assert_eq!(
-            encoder.patch_embed.proj_weight.into_data().shape.as_slice(),
+            encoder
+                .patch_embed
+                .proj_weight
+                .into_data()
+                .shape()
+                .as_slice(),
             &[config.backbone.embed_dim(), 3, config.ps, config.ps]
         );
     }
@@ -3740,7 +3750,7 @@ mod tests {
         let output = encoder.forward(input, 2);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 3, 2, 2]);
+        assert_eq!(data.shape().as_slice(), &[1, 3, 2, 2]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -3840,7 +3850,7 @@ mod tests {
         let output = mlp.forward(input);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 2, 3, 2]);
+        assert_eq!(data.shape().as_slice(), &[1, 2, 3, 2]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -3881,7 +3891,7 @@ mod tests {
         let projected = attn.project_output(values, 1, 2, 3);
         let data = projected.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(data.shape().as_slice(), &[1, 2, 3, 4]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -3900,7 +3910,7 @@ mod tests {
         let output = attn.forward_no_rel_pos(input);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(data.shape().as_slice(), &[1, 2, 3, 4]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -3933,7 +3943,7 @@ mod tests {
         let output = attn.add_decomposed_rel_pos(scores, q, 2, 2);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 4, 4]);
+        assert_eq!(data.shape().as_slice(), &[1, 4, 4]);
         assert_eq!(
             data.try_into_vec::<f32>().unwrap(),
             vec![
@@ -3957,7 +3967,7 @@ mod tests {
         let output = block.forward(input);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(data.shape().as_slice(), &[1, 2, 3, 4]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -3979,7 +3989,7 @@ mod tests {
         let output = block.forward(input);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 3, 5, 4]);
+        assert_eq!(data.shape().as_slice(), &[1, 3, 5, 4]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -4001,7 +4011,7 @@ mod tests {
         let output = block.forward(input);
         let data = output.into_data();
 
-        assert_eq!(data.shape.as_slice(), &[1, 2, 2, 4]);
+        assert_eq!(data.shape().as_slice(), &[1, 2, 2, 4]);
         assert!(data
             .try_into_vec::<f32>()
             .unwrap()
@@ -4059,7 +4069,7 @@ mod tests {
                 original_width: 5
             }
         );
-        assert_eq!(restored_data.shape.as_slice(), &[1, 3, 5, 1]);
+        assert_eq!(restored_data.shape().as_slice(), &[1, 3, 5, 1]);
         assert_eq!(restored_data.try_into_vec::<f32>().unwrap(), values);
     }
 }
