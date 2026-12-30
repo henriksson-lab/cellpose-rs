@@ -22,9 +22,6 @@ const NORM_EPS: f64 = 1e-5;
 /// The class token and four storage tokens precede the patch tokens.
 const PREFIX_TOKENS: usize = 5;
 
-/// Upper bound on the attention scores held at once, in elements (1 GiB of `f32`).
-const MAX_SCORES: usize = 256 << 20;
-
 /// CPDINO network with Candle tensors.
 pub struct CpDinoTransformer {
     family: ModelFamily,
@@ -104,27 +101,9 @@ impl Rope {
 }
 
 /// Scaled dot-product attention over `[heads, tokens, head_dim]` tensors.
-///
-/// The score matrix is quadratic in the token count, so long inputs run in slices of heads.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    let (heads, tokens, head_dim) = q.dims3()?;
-    let scale = 1.0 / (head_dim as f64).sqrt();
-    if q.device().is_cpu() {
-        return candle_nn::attention::tiled_attention_cpu(q, k, v, scale as f32, None);
-    }
-    let q = (q * scale)?;
-    let k = k.t()?;
-    let step = (MAX_SCORES / (tokens * tokens)).clamp(1, heads);
-    let mut parts = Vec::with_capacity(heads.div_ceil(step));
-    for start in (0..heads).step_by(step) {
-        let len = step.min(heads - start);
-        let scores = q.narrow(0, start, len)?.matmul(&k.narrow(0, start, len)?)?;
-        parts.push(candle_nn::ops::softmax_last_dim(&scores)?.matmul(&v.narrow(0, start, len)?)?);
-    }
-    if parts.len() == 1 {
-        return Ok(parts.remove(0));
-    }
-    Tensor::cat(&parts, 0)
+    let head_dim = q.dim(D::Minus1)?;
+    candle_nn::attention::tiled_attention(q, k, v, 1.0 / (head_dim as f64).sqrt())
 }
 
 /// Adds the time since `start` to `field`, once the device has caught up.
