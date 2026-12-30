@@ -96,36 +96,43 @@ Rust library.
 
 ## Benchmarks
 
-Measured 2026-12-30 at commit `5ee00ea` (Candle backend) against Python
+Measured 2026-12-30 at commit `b9ec4c0` (Candle backend) against Python
 Cellpose v4.3 (`9a86c9a`, PyTorch 2.9.0). Rust and Python took turns over three
-rounds on a shared machine (load average 45-65 on 40 threads), so absolute times
-are inflated. Times are the median evaluation time for one image after a warmup
-pass. A ratio above 1 means Rust is slower; it is the median of the three rounds,
-with the lowest and highest in brackets.
+rounds on a shared machine. Times are the median evaluation time for one image
+after a warmup pass. A ratio above 1 means Rust is slower; it is the median of
+the three rounds, with the lowest and highest in brackets.
 
 GPU, 15 runs each:
 
 | Model | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cpsam_v2` | 0.26s | 0.27s | 1.01x (0.88-1.08) | 1622 MiB | 2125 MiB | 44/44 |
-| `cpsam` | 0.24s | 0.24s | 1.19x (1.05-1.26) | 1620 MiB | 2126 MiB | 44/44 |
-| `cpdino` | 0.49s | 0.41s | 1.20x (1.15-1.21) | 1670 MiB | 2095 MiB | 44/44 |
-| `cpdino-vitb` | 0.21s | 0.18s | 1.16x (1.14-1.29) | 804 MiB | 1471 MiB | 40/40 |
+| `cpsam_v2` | 0.18s | 0.19s | 1.00x (0.99-1.08) | 1650 MiB | 2139 MiB | 44/44 |
+| `cpsam` | 0.19s | 0.19s | 1.02x (1.01-1.03) | 1637 MiB | 2140 MiB | 44/44 |
+| `cpdino` | 0.39s | 0.35s | 1.09x (1.00-1.11) | 1687 MiB | 2108 MiB | 44/44 |
+| `cpdino-vitb` | 0.17s | 0.16s | 1.05x (0.98-1.05) | 821 MiB | 1483 MiB | 40/40 |
 
-CPU, both limited to 8 threads, 3 runs each, so these are rougher:
+CPU, both limited to 8 threads, 6 runs each:
 
 | Model | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cpsam_v2` | 3.01s | 4.64s | 0.66x (0.63-0.74) | 1285 MiB | 3096 MiB | 44/44 |
-| `cpsam` | 2.93s | 3.76s | 0.77x (0.74-0.86) | 1283 MiB | 3096 MiB | 44/44 |
-| `cpdino` | 6.33s | 6.52s | 0.97x (0.94-1.01) | 2391 MiB | 3060 MiB | 44/44 |
-| `cpdino-vitb` | 2.16s | 1.99s | 1.04x (1.00-1.18) | 703 MiB | 1481 MiB | 40/40 |
+| `cpsam_v2` | 2.33s | 3.04s | 0.82x (0.72-0.93) | 1287 MiB | 3110 MiB | 44/44 |
+| `cpsam` | 2.53s | 3.59s | 0.61x (0.47-0.96) | 1286 MiB | 3110 MiB | 44/44 |
+| `cpdino` | 4.52s | 4.01s | 1.13x (1.13-1.15) | 2393 MiB | 3075 MiB | 44/44 |
+| `cpdino-vitb` | 1.56s | 1.34s | 1.16x (1.14-1.18) | 704 MiB | 1448 MiB | 40/40 |
+
+CPU, all 40 threads, 6 runs each. These are **rough**, as other jobs were
+competing for the cores:
+
+| Model | Rust time | Python time | Time ratio (range) | Rust peak RSS | Python peak RSS | Cells Rust/Python |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpsam_v2` | 3.16s | 3.96s | 0.88x (0.74-1.05) | 1431 MiB | 3107 MiB | 44/44 |
+| `cpsam` | 2.68s | 2.60s | 0.96x (0.72-1.21) | 1430 MiB | 3107 MiB | 44/44 |
+| `cpdino` | 3.60s | 4.32s | 0.79x (0.78-1.10) | 2441 MiB | 3074 MiB | 44/44 |
+| `cpdino-vitb` | 1.75s | 1.15s | 1.51x (1.40-1.53) | 753 MiB | 1521 MiB | 40/40 |
 
 The cells matched Python's for every model. The outlines were identical too,
 except for one pixel with `cpsam` on CPU.
 
-- Using all cores on a lightly loaded machine has not been measured with this
-  version. Python was 3.5-5.9x faster there than a much earlier build.
 - Image: `demodata/demo_images/img08.png` (210 x 153 pixels), `--diameter 30`,
   batch size 8, F32. This is a small image; ratios may differ on larger ones.
 - Hardware: Quadro RTX 5000 and 2.0 GHz Xeon Gold 6138. Rust used CUDA 13.4,
